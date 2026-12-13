@@ -9,7 +9,7 @@ All shortcuts can be changed in Settings › Shortcuts.
 | → / PageDown | Next image |
 | ← / PageUp | Previous image |
 | Home / End | First / last image in the folder |
-| Esc | Close viewer (or cancel the current action / dialog) |
+| Esc | Close viewer (or cancel the current action / dialog); on the start screen: quit |
 | F / F11 | Toggle fullscreen |
 | + / - | Zoom in / out |
 | 0 | Fit image to window |
@@ -22,6 +22,15 @@ All shortcuts can be changed in Settings › Shortcuts.
 | Ctrl+Shift+P | Print |
 | Ctrl+F | Find duplicates |
 | Ctrl+Shift+X | Screenshot (also system-wide) |
+| Thumbnail strip: right-click › Spherical view 360° / 180° | Look around inside a panorama or VR180 photo (offered for pictures labelled 180° / 360°) |
+| Spherical view: left drag | Look in every direction |
+| Spherical view: wheel, + / − , 0, Esc | Zoom (field of view), reset, back to the normal view |
+| Screenshot: left drag | Free area |
+| Screenshot: right drag | Area snapped to 1:1, 3:2, 4:3, 16:9, 16:10, 21:9, 32:9… (red frame) |
+| Screenshot: middle (wheel) drag | Paper size A4 / A3 / A5, Letter, Legal, Tabloid, portrait or landscape (green frame) |
+| Screenshot: left drag inside the area / on a grab point | Move the area / resize it (8 grab points; *Keep ratio* in the bar keeps its shape — on by default after a right or middle drag) |
+| Screenshot: arrows (Shift = 10 px) | Nudge the area |
+| Screenshot: Enter / Ctrl+C / Esc | Save in the chosen folder / copy / cancel |
 | Ctrl+S / Ctrl+Shift+S | Save project / Save project as |
 | Ctrl+O / Ctrl+Shift+O / Ctrl+P | Open file / folder / project |
 | Ctrl+N | Open in a new window |

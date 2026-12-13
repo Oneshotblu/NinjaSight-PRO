@@ -1,0 +1,1102 @@
+//! `--selftest <folder>`: generates sample pictures in every supported format
+//! (including HEIC) and runs the main workflows end to end without the UI:
+//! decoding, EXIF orientation, thumbnails, batch resizing/conversion, project
+//! save/reopen/edit, project resize, flattened export and PDF export.
+
+use crate::annot::*;
+use crate::batch::{self, QueueItem};
+use crate::doc::Document;
+use crate::imaging::{self, EncodeSettings, Metadata, OutFormat};
+use crate::settings::{BatchSettings, OutputMode};
+use image::{Rgba, RgbaImage};
+use std::path::Path;
+
+fn sample(w: u32, h: u32, seed: u32) -> RgbaImage {
+    let mut img = RgbaImage::new(w, h);
+    for (x, y, p) in img.enumerate_pixels_mut() {
+        let fx = x as f32 / w as f32;
+        let fy = y as f32 / h as f32;
+        let r = (40.0 + 180.0 * fx) as u8;
+        let g = (60.0 + 120.0 * fy) as u8;
+        let b = (120 + (seed * 37) % 120) as u8;
+        *p = Rgba([r, g, b, 255]);
+    }
+    // A bright "up" marker in the top-left quarter so orientation can be checked.
+    for y in h / 10..h / 4 {
+        for x in w / 10..w / 4 {
+            img.put_pixel(x, y, Rgba([255, 255, 255, 255]));
+        }
+    }
+    img
+}
+
+fn exif_with_orientation(o: u16) -> Vec<u8> {
+    let mut v = b"II*\0".to_vec();
+    v.extend_from_slice(&8u32.to_le_bytes());
+    v.extend_from_slice(&1u16.to_le_bytes());
+    v.extend_from_slice(&0x0112u16.to_le_bytes());
+    v.extend_from_slice(&3u16.to_le_bytes());
+    v.extend_from_slice(&1u32.to_le_bytes());
+    v.extend_from_slice(&o.to_le_bytes());
+    v.extend_from_slice(&[0, 0]);
+    v.extend_from_slice(&0u32.to_le_bytes());
+    v
+}
+
+struct T {
+    pass: usize,
+    fail: usize,
+}
+
+impl T {
+    fn check(&mut self, name: &str, ok: bool, detail: String) {
+        if ok {
+            self.pass += 1;
+            println!("PASS  {name}  {detail}");
+        } else {
+            self.fail += 1;
+            println!("FAIL  {name}  {detail}");
+        }
+    }
+}
+
+pub fn run(dir: &Path) -> i32 {
+    let mut t = T { pass: 0, fail: 0 };
+    let src = dir.join("samples");
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir_all(&src).unwrap();
+    let img = sample(1600, 1200, 1);
+
+    // 1. Write samples in every format.
+    let formats = [
+        ("photo_a.jpg", OutFormat::Jpeg),
+        ("photo_b.png", OutFormat::Png),
+        ("photo_c.webp", OutFormat::Webp),
+        ("photo_d.bmp", OutFormat::Bmp),
+        ("photo_e.tif", OutFormat::Tiff),
+        ("photo_f.heic", OutFormat::Heic),
+        ("photo_h.avif", OutFormat::Avif),
+        ("photo_i.tga", OutFormat::Tga),
+        ("photo_j.jp2", OutFormat::Jp2),
+        ("photo_k.gif", OutFormat::Gif),
+        ("photo_l.dng", OutFormat::Dng),
+    ];
+    for (name, fmt) in formats {
+        let s = EncodeSettings { format: fmt, ..Default::default() };
+        let start = std::time::Instant::now();
+        let r = imaging::encode(&img, &s, &Metadata::default()).and_then(|b| imaging::write_atomic(&src.join(name), &b));
+        t.check(&format!("write {name}"), r.is_ok(), format!("{:?} {} ms", r.err(), start.elapsed().as_millis()));
+    }
+    // Updates: reading the release list and comparing versions.
+    {
+        let (parsed, cmp, short) = crate::updates::selftest_parse();
+        t.check("update check reads the version from the installer name (tag Alba)", parsed, String::new());
+        t.check("update check compares versions (1.2.10 > 1.2.9)", cmp && short, String::new());
+        // "What's new" of the setup: the README sections after the installed version.
+        let new = crate::updates::whats_new_since("1.2.20");
+        let vers: Vec<String> = new.iter().map(|(v, _)| v.clone()).collect();
+        let wanted = ["1.2.21", "1.2.22", "1.2.23"].iter().all(|w| vers.iter().any(|v| v.as_str() == *w));
+        let newer_only = vers.iter().all(|v| crate::updates::version_in(v).map(|v| crate::updates::newer(&v, &[1, 2, 20])).unwrap_or(false));
+        let descending = vers.windows(2).all(|w| crate::updates::version_in(&w[0]).zip(crate::updates::version_in(&w[1])).map(|(a, b)| crate::updates::newer(&a, &b)).unwrap_or(false));
+        t.check("what's new shows the versions after the installed one, newest first", wanted && newer_only && descending && !vers.is_empty(), format!("{vers:?}"));
+        t.check("what's new is empty for this version", crate::updates::whats_new_since(env!("CARGO_PKG_VERSION")).is_empty(), String::new());
+        match crate::updates::selftest_online() {
+            Some(r) => t.check("update check reads the real GitHub release list", r.as_ref().map(|r| !r.version.is_empty() && r.asset_url.starts_with("https://")).unwrap_or(false), format!("{:?}", r.map(|r| (r.version, r.asset_name)))),
+            None => println!("SKIP  online update check: no internet"),
+        }
+        if let Some(r) = crate::updates::selftest_download(dir) {
+            t.check("update download: the real installer arrives complete", r.is_ok(), format!("{r:?}"));
+        }
+    }
+    // Printing: two pages (fit and fill) to "Microsoft Print to PDF" when installed.
+    {
+        let out = dir.join("print-test.pdf");
+        match crate::print::selftest_pdf(img.clone(), &out) {
+            Some(r) => {
+                let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+                t.check("print to a Windows printer (Microsoft Print to PDF, 5 pictures at 4 per page = 2 pages)", r.as_ref().map(|n| *n == 2).unwrap_or(false) && size > 10_000, format!("{r:?}, {size} bytes"));
+            }
+            None => println!("SKIP  print test: Microsoft Print to PDF is not installed"),
+        }
+        let info = crate::print::PageInfo { w: 210.0, h: 297.0, off_x: 4.0, off_y: 4.0, pw: 202.0, ph: 289.0 };
+        for n in crate::print::PER_PAGE {
+            let l = crate::print::Layout { per_page: n, margin_mm: 8.0, gap_mm: 4.0, caption: true, placement: crate::print::Placement::Fit, auto_rotate: true };
+            let c = crate::print::cells(&info, &l);
+            let inside = c.iter().all(|(f, cap)| f.0 >= 8.0 && f.1 >= 8.0 && f.0 + f.2 <= 202.01 && cap.map(|k| k.1 + k.3 <= 289.01).unwrap_or(false));
+            t.check(&format!("print layout: {n} frame(s) per page inside the margins"), c.len() == n && inside, format!("{} frames", c.len()));
+        }
+        let ((dx, dy, dw, dh), _) = crate::print::place(4000.0, 3000.0, 2000.0, 2000.0, false);
+        t.check("print fit keeps the proportions, centred", (dw - 2000.0).abs() < 0.5 && (dh - 1500.0).abs() < 0.5 && dx.abs() < 0.5 && (dy - 250.0).abs() < 0.5, format!("{dx} {dy} {dw} {dh}"));
+        let (_, (sx, sy, sw, sh)) = crate::print::place(4000.0, 3000.0, 2000.0, 2000.0, true);
+        t.check("print fill crops the sides", (sw - 3000.0).abs() < 0.5 && (sh - 3000.0).abs() < 0.5 && (sx - 500.0).abs() < 0.5 && sy.abs() < 0.5, format!("{sx} {sy} {sw} {sh}"));
+    }
+    // GIF via the image crate.
+    let gif = src.join("photo_g.gif");
+    let r = image::DynamicImage::ImageRgba8(imaging::fit_thumbnail(&img, 400)).save(&gif);
+    t.check("write photo_g.gif", r.is_ok(), String::new());
+    // Portrait HEIC with alpha and a JPEG carrying EXIF orientation 6 (rotate 90 cw).
+    let portrait = sample(900, 1400, 2);
+    let r = imaging::encode(&portrait, &EncodeSettings { format: OutFormat::Heic, ..Default::default() }, &Metadata::default())
+        .and_then(|b| imaging::write_atomic(&src.join("portrait.heic"), &b));
+    t.check("write portrait.heic", r.is_ok(), format!("{:?}", r.err()));
+    let r = imaging::encode(
+        &img,
+        &EncodeSettings { format: OutFormat::Jpeg, ..Default::default() },
+        &Metadata { exif: Some(exif_with_orientation(6)), icc: None, keep_orientation_tag: true, source: None },
+    )
+    .and_then(|b| imaging::write_atomic(&src.join("rotated_exif6.jpg"), &b));
+    t.check("write rotated_exif6.jpg", r.is_ok(), format!("{:?}", r.err()));
+    std::fs::write(src.join("broken.heic"), b"\0\0\0\x18ftypheic\0\0\0\0mif1heicgarbage").unwrap();
+    std::fs::write(src.join("broken.jpg"), b"\xFF\xD8\xFF\xE0 not really a jpeg").unwrap();
+
+    // 2. Decode everything.
+    let mut entries: Vec<_> = std::fs::read_dir(&src).unwrap().flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for p in &entries {
+        let name = p.file_name().unwrap().to_string_lossy().to_string();
+        let start = std::time::Instant::now();
+        let r = imaging::load_path(p);
+        let ms = start.elapsed().as_millis();
+        if name.starts_with("broken") {
+            t.check(&format!("graceful error {name}"), r.is_err(), r.err().unwrap_or_default());
+            continue;
+        }
+        match r {
+            Ok((d, _)) => {
+                let (w, h) = d.image.dimensions();
+                let expect = match name.as_str() {
+                    "portrait.heic" => (900, 1400),
+                    "rotated_exif6.jpg" => (1200, 1600),
+                    "photo_g.gif" => (400, 300),
+                    _ => (1600, 1200),
+                };
+                t.check(&format!("decode {name}"), (w, h) == expect, format!("{} {w}x{h} in {ms} ms", d.format));
+                if name == "rotated_exif6.jpg" {
+                    // The white marker (top-left in the stored pixels) must now be top-right.
+                    let px = d.image.get_pixel(w - w / 6, h / 6).0;
+                    t.check("EXIF orientation applied", px[0] > 240 && px[1] > 240, format!("pixel {px:?}"));
+                }
+            }
+            Err(e) => t.check(&format!("decode {name}"), false, e),
+        }
+    }
+
+    // 3. Thumbnails (HEIC included).
+    for p in &entries {
+        let name = p.file_name().unwrap().to_string_lossy().to_string();
+        if name.starts_with("broken") {
+            continue;
+        }
+        let r = imaging::make_thumbnail(p, 256);
+        t.check(&format!("thumbnail {name}"), r.as_ref().map(|i| i.width().max(i.height()) <= 256).unwrap_or(false), r.err().unwrap_or_default());
+    }
+
+    // 4. Batch: folder with JPG/PNG/WEBP/HEIC -> 800x600 JPEG into an output folder.
+    let mut items = Vec::new();
+    batch::scan_folder(&src, false, &mut items, &src);
+    let items: Vec<QueueItem> = items.into_iter().filter(|i| !i.path.to_string_lossy().contains("broken")).collect();
+    let out = dir.join("batch_out");
+    let mut bs = BatchSettings::default();
+    bs.resize.width = 800;
+    bs.resize.height = 600;
+    bs.encode.format = OutFormat::Jpeg;
+    bs.encode.jpeg_quality = 85;
+    bs.output = OutputMode::Folder;
+    bs.folder = Some(out.clone());
+    bs.pattern = "{name}_{width}".into();
+    let before: Vec<(String, u64)> = items.iter().map(|i| (i.path.display().to_string(), std::fs::metadata(&i.path).unwrap().len())).collect();
+    let progress = batch::start(items.clone(), bs.clone(), None);
+    while !progress.finished.load(std::sync::atomic::Ordering::SeqCst) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let done = progress.done.load(std::sync::atomic::Ordering::SeqCst);
+    t.check("batch processed all", done == items.len(), format!("{done}/{} in {} ms", items.len(), progress.elapsed_ms.load(std::sync::atomic::Ordering::SeqCst)));
+    for st in progress.states.lock().unwrap().iter() {
+        match st {
+            batch::ItemState::Done { output, w, h, .. } => {
+                let ok = imaging::load_path(output).map(|(d, _)| d.image.dimensions() == (*w, *h)).unwrap_or(false)
+                    && output.extension().unwrap() == "jpg"
+                    && (*w <= 800 && *h <= 800);
+                t.check(&format!("batch output {}", output.file_name().unwrap().to_string_lossy()), ok, format!("{w}x{h}"));
+            }
+            other => t.check("batch item", false, format!("{other:?}")),
+        }
+    }
+    let unchanged = before.iter().all(|(p, s)| std::fs::metadata(p).map(|m| m.len() == *s).unwrap_or(false));
+    t.check("originals unchanged after batch", unchanged, String::new());
+    // HEIC -> PNG, naming suffix in same folder
+    let mut bs2 = BatchSettings::default();
+    bs2.resize.mode = imaging::SizeMode::Percent;
+    bs2.resize.percent = 50.0;
+    bs2.encode.format = OutFormat::Png;
+    let heic_item = items.iter().find(|i| i.path.extension().unwrap() == "heic").unwrap().clone();
+    let r = batch::process_one(&bs2, &heic_item, 0);
+    t.check("HEIC -> PNG 50%", matches!(&r, Ok(batch::ItemState::Done { w: 800, h: 600, .. }) | Ok(batch::ItemState::Done { w: 450, h: 700, .. })), format!("{r:?}"));
+
+    // 5. Project workflow (Test C/D/G).
+    let heic = src.join("photo_f.heic");
+    let (d, bytes) = imaging::load_path(&heic).unwrap();
+    let mut doc = Document::from_decoded(Some(heic.clone()), d, bytes);
+    let st = Style::default();
+    let shapes = vec![
+        Shape::Text { rect: R { x: 100.0, y: 100.0, w: 400.0, h: 120.0 }, text: "Inspection note:\ncrack near weld".into() },
+        Shape::Arrow { a: P::new(600.0, 600.0), b: P::new(900.0, 400.0), double: false },
+        Shape::Arrow { a: P::new(600.0, 700.0), b: P::new(900.0, 800.0), double: true },
+        Shape::Rect { rect: R { x: 950.0, y: 300.0, w: 300.0, h: 200.0 } },
+        Shape::Ellipse { rect: R { x: 200.0, y: 700.0, w: 300.0, h: 200.0 } },
+        Shape::Line { a: P::new(50.0, 1100.0), b: P::new(500.0, 1100.0) },
+        Shape::Pen { points: (0..40).map(|i| P::new(1000.0 + i as f32 * 10.0, 900.0 + (i as f32 * 0.3).sin() * 40.0)).collect() },
+        Shape::Highlighter { points: vec![P::new(100.0, 400.0), P::new(500.0, 400.0)] },
+        Shape::Highlight { rect: R { x: 1200.0, y: 50.0, w: 300.0, h: 100.0 }, mode: HighlightMode::Color },
+        Shape::Blur { rect: R { x: 1300.0, y: 600.0, w: 200.0, h: 200.0 }, radius: 12.0 },
+        Shape::Pixelate { rect: R { x: 1300.0, y: 850.0, w: 200.0, h: 200.0 }, block: 16.0 },
+        Shape::Marker { center: P::new(700.0, 200.0), radius: 30.0, number: 1 },
+        Shape::Callout { rect: R { x: 700.0, y: 900.0, w: 300.0, h: 100.0 }, tail: P::new(600.0, 1100.0), text: "Callout".into() },
+    ];
+    for s in shapes {
+        doc.checkpoint();
+        let id = doc.alloc_id();
+        doc.annotations.push(Annotation::new(id, s, st.clone()));
+    }
+    // Undo / redo
+    let n = doc.annotations.len();
+    doc.undo();
+    t.check("undo removes last object", doc.annotations.len() == n - 1, String::new());
+    doc.redo();
+    t.check("redo restores it", doc.annotations.len() == n, String::new());
+    doc.annotations[0].rotation = 15.0;
+    let pvp = dir.join("project test é.pvp");
+    let r = doc.save_project(&pvp);
+    t.check("save .pvp (non-ASCII path)", r.is_ok(), format!("{:?}", r.err()));
+    let p = crate::project::load(&pvp);
+    t.check("reopen .pvp", p.is_ok(), p.as_ref().err().cloned().unwrap_or_default());
+    let p = p.unwrap();
+    t.check("integrity check clean", p.warnings.is_empty(), format!("{:?}", p.warnings));
+    t.check("original image embedded byte-identical", p.original_bytes == std::fs::read(&heic).unwrap(), String::new());
+    let mut doc2 = Document::from_project(&pvp, p).unwrap();
+    t.check("annotations restored", doc2.annotations == doc.annotations, format!("{} objects", doc2.annotations.len()));
+    // Modify, add, save again.
+    if let Some(txt) = doc2.annotations[0].text_mut() {
+        txt.push_str(" (checked)");
+    }
+    doc2.annotations[1].translate(P::new(10.0, 10.0));
+    let id = doc2.alloc_id();
+    doc2.annotations.push(Annotation::new(id, Shape::Rect { rect: R { x: 10.0, y: 10.0, w: 50.0, h: 50.0 } }, st.clone()));
+    let r = doc2.save_project(&pvp);
+    t.check("save again", r.is_ok(), String::new());
+    let doc3 = Document::from_project(&pvp, crate::project::load(&pvp).unwrap()).unwrap();
+    t.check("edits persisted & editable", doc3.annotations == doc2.annotations && doc3.annotations[0].text().unwrap().ends_with("(checked)"), String::new());
+    // Resize project 50%.
+    let mut doc4 = doc3;
+    let before_center = doc4.annotations[3].frame().center();
+    let r = doc4.resize_project(800, 600, imaging::Filter::Lanczos, 0.0);
+    let after_center = doc4.annotations[3].frame().center();
+    t.check(
+        "resize project scales annotations",
+        r.is_ok() && doc4.display.dimensions() == (800, 600) && (after_center.x - before_center.x * 0.5).abs() < 0.01 && (after_center.y - before_center.y * 0.5).abs() < 0.01,
+        format!("{before_center:?} -> {after_center:?}"),
+    );
+    let pvp2 = dir.join("resized.pvp");
+    doc4.save_project(&pvp2).unwrap();
+    let doc5 = Document::from_project(&pvp2, crate::project::load(&pvp2).unwrap()).unwrap();
+    t.check("resized project reopens", doc5.display.dimensions() == (800, 600) && doc5.annotations.len() == doc4.annotations.len(), String::new());
+    t.check("source HEIC untouched", std::fs::read(&heic).unwrap() == *doc.original_bytes, String::new());
+    // Flattened export at a new resolution.
+    let flat = doc5.flatten(400, 300, imaging::Filter::Lanczos, true);
+    let r = imaging::encode(&flat, &EncodeSettings { format: OutFormat::Png, ..Default::default() }, &Metadata::default())
+        .and_then(|b| imaging::write_atomic(&dir.join("flattened_400.png"), &b));
+    t.check("export flattened resized image", r.is_ok() && flat.dimensions() == (400, 300), String::new());
+    let full = doc2.flatten(doc2.display.width(), doc2.display.height(), imaging::Filter::Lanczos, true);
+    let _ = imaging::encode(&full, &EncodeSettings { format: OutFormat::Png, ..Default::default() }, &Metadata::default())
+        .and_then(|b| imaging::write_atomic(&dir.join("flattened_full.png"), &b));
+    // PDF
+    let imgs = vec![("one".to_string(), flat.clone()), ("two".to_string(), img.clone()), ("three".to_string(), portrait.clone())];
+    let r = crate::pdf::write_pdf(
+        &dir.join("export.pdf"),
+        imgs,
+        &crate::pdf::PdfOptions { page: "A4".into(), landscape: None, margin_mm: 10.0, per_page: 2, captions: true, jpeg_quality: 85, title: "Test".into() },
+    );
+    let pdf_ok = r.is_ok() && std::fs::read(dir.join("export.pdf")).map(|b| b.starts_with(b"%PDF") && b.ends_with(b"%%EOF\n")).unwrap_or(false);
+    t.check("PDF export", pdf_ok, format!("{:?}", r.err()));
+    // Collage from several pictures in every layout.
+    {
+        use crate::slides::{CollageOpts, Layout, compose};
+        let imgs = vec![img.clone(), portrait.clone(), flat.clone()];
+        let items: Vec<(f32, Option<eframe::egui::Rect>)> = imgs.iter().map(|i| (i.height() as f32 / i.width() as f32, None)).collect();
+        for (layout, name) in [(Layout::Grid, "grid"), (Layout::Row, "row"), (Layout::Column, "column"), (Layout::Arranged, "arranged")] {
+            let o = CollageOpts { layout, width: 1200, ..Default::default() };
+            let c = compose(&imgs, &items, &o);
+            let ok = c.width() == 1200 && c.height() > 100;
+            if name == "grid" {
+                let _ = c.save(dir.join("collage_grid.png"));
+            }
+            t.check(&format!("collage {name}"), ok, format!("{}x{}", c.width(), c.height()));
+        }
+    }
+    // Photo corrections (Edit mode).
+    {
+        use crate::edit::*;
+        let id = Adjust::default();
+        let luts = id.luts();
+        t.check("adjust identity LUT", (0..256).all(|i| luts[0][i] as usize == i && luts[2][i] as usize == i), String::new());
+        let mut a = Adjust::default();
+        let (b, w) = auto_levels(&img);
+        a.black = b;
+        a.white = w;
+        a.curves[0] = vec![[0.0, 0.0], [0.5, 0.65], [1.0, 1.0]];
+        a.temperature = 30.0;
+        a.saturation = 20.0;
+        let out = a.apply(&img);
+        t.check("adjustments change pixels", out.dimensions() == img.dimensions() && out.as_raw() != img.as_raw(), format!("levels {b:?}-{w:?}"));
+        t.check("curve passes through points", (eval_curve(&a.curves[0], 0.5) - 0.65).abs() < 1e-4, String::new());
+        let wb = auto_wb(&img);
+        t.check("auto white balance gains", wb.iter().all(|g| *g > 0.4 && *g < 2.6), format!("{wb:?}"));
+        let q = [P::new(100.0, 80.0), P::new(1500.0, 120.0), P::new(1450.0, 1100.0), P::new(150.0, 1150.0)];
+        match warp_perspective(&img, q) {
+            Ok((wimg, h)) => {
+                let m = apply_h(&h, q[2]);
+                t.check("perspective warp", wimg.width() > 1000 && (m.x - wimg.width() as f32).abs() < 1.0 && (m.y - wimg.height() as f32).abs() < 1.0, format!("{}x{}", wimg.width(), wimg.height()));
+            }
+            Err(e) => t.check("perspective warp", false, e),
+        }
+        let mut d = Document::from_project(&pvp, crate::project::load(&pvp).unwrap()).unwrap();
+        let before = d.annotations[3].frame().center();
+        let cropped = image::imageops::crop_imm(&*d.display, 100, 50, 800, 600).to_image();
+        d.apply_pixel_edit(cropped, Some(&|p: P| P::new(p.x - 100.0, p.y - 50.0)), "Crop");
+        let after = d.annotations[3].frame().center();
+        t.check("crop moves annotations", d.display.dimensions() == (800, 600) && (after.x - (before.x - 100.0)).abs() < 0.01, String::new());
+        let cp = dir.join("cropped.pvp");
+        let ok = d.save_project(&cp).is_ok() && Document::from_project(&cp, crate::project::load(&cp).unwrap()).map(|x| x.display.dimensions() == (800, 600)).unwrap_or(false);
+        t.check("edited picture saved in project", ok, String::new());
+        d.undo();
+        t.check("undo crop", d.display.dimensions() == (1600, 1200), String::new());
+        // Fine rotation of the crop frame.
+        let cr = R { x: 100.0, y: 50.0, w: 800.0, h: 600.0 };
+        let plain = image::imageops::crop_imm(&img, 100, 50, 800, 600).to_image();
+        let straight = rotated_crop(&img, cr, 0.0);
+        t.check("rotated crop at 0° equals the plain crop", straight.dimensions() == (800, 600) && straight.as_raw() == plain.as_raw(), format!("{:?}", straight.dimensions()));
+        // A dark line tilted 10° down-right: turning the crop by +10° levels it.
+        let mut line = RgbaImage::from_pixel(200, 200, Rgba([250, 250, 250, 255]));
+        let (s10, c10) = 10.0f32.to_radians().sin_cos();
+        for y in 0..200u32 {
+            for x in 0..200u32 {
+                let (dx, dy) = (x as f32 + 0.5 - 100.0, y as f32 + 0.5 - 100.0);
+                if (dx * s10 - dy * c10).abs() < 1.2 {
+                    line.put_pixel(x, y, Rgba([20, 20, 20, 255]));
+                }
+            }
+        }
+        let turned = rotated_crop(&line, R { x: 0.0, y: 0.0, w: 200.0, h: 200.0 }, 10.0);
+        let best = (0..200).map(|row| (0..200).filter(|x| turned.get_pixel(*x, row).0[0] < 100).count()).max().unwrap_or(0);
+        t.check("turning a 10° line by +10° makes it level", best > 160, format!("{best} dark pixels in the fullest row"));
+        // A dark dot: the crop's homography must land where the turned crop draws it.
+        let mut dots = RgbaImage::from_pixel(200, 200, Rgba([250, 250, 250, 255]));
+        let dot = P::new(120.0, 80.0);
+        for y in 0..200u32 {
+            for x in 0..200u32 {
+                if (x as f32 + 0.5 - dot.x).powi(2) + (y as f32 + 0.5 - dot.y).powi(2) <= 9.0 {
+                    dots.put_pixel(x, y, Rgba([10, 10, 10, 255]));
+                }
+            }
+        }
+        let dr = R { x: 50.0, y: 60.0, w: 100.0, h: 80.0 };
+        let q_dot = apply_h(&crop_homography(dr, 30.0), dot);
+        let around = rotated_crop(&dots, dr, 30.0);
+        let (mut sx, mut sy, mut n) = (0.0f32, 0.0f32, 0.0f32);
+        for (x, y, px) in around.enumerate_pixels() {
+            if px.0[0] < 128 {
+                sx += x as f32 + 0.5;
+                sy += y as f32 + 0.5;
+                n += 1.0;
+            }
+        }
+        let off = ((sx / n.max(1.0) - q_dot.x).powi(2) + (sy / n.max(1.0) - q_dot.y).powi(2)).sqrt();
+        t.check("crop homography matches the turned crop", n > 10.0 && off < 1.0, format!("{off:.2} px apart"));
+    }
+    // Marker fill/border, vector shapes and dashed lines in the exported picture.
+    {
+        let white = RgbaImage::from_pixel(300, 300, Rgba([255, 255, 255, 255]));
+        let mut ms = Style::default();
+        ms.fill = [0, 0, 255, 255];
+        ms.border = true;
+        ms.border_color = [255, 255, 0, 255];
+        ms.border_width = 5.0;
+        let marker = Annotation::new(1, Shape::Marker { center: P::new(60.0, 60.0), radius: 30.0, number: 0 }, ms);
+        let mut ss = Style::default();
+        ss.fill = [0, 200, 0, 255];
+        let star = Annotation::new(2, Shape::Polygon { rect: R { x: 160.0, y: 20.0, w: 120.0, h: 120.0 }, kind: PolyKind::Star }, ss);
+        let mut ls = Style::default();
+        ls.width = 6.0;
+        ls.dash = DashStyle::Dashed;
+        let line = Annotation::new(3, Shape::Line { a: P::new(20.0, 220.0), b: P::new(280.0, 220.0) }, ls);
+        let out = crate::render::flatten(&white, &[marker, star, line], 300, 300, imaging::Filter::Lanczos, true);
+        let px = |x: u32, y: u32| out.get_pixel(x, y).0;
+        t.check("point fill colour", px(60, 60)[2] > 200 && px(60, 60)[0] < 60, format!("{:?}", px(60, 60)));
+        t.check("point border colour", px(60 + 28, 60)[0] > 200 && px(60 + 28, 60)[2] < 80, format!("{:?}", px(88, 60)));
+        t.check("star shape filled", px(220, 85)[1] > 150 && px(220, 85)[0] < 80, format!("{:?}", px(220, 85)));
+        let row: Vec<bool> = (20..280).map(|x| px(x, 220)[1] < 128).collect();
+        let gaps = row.windows(2).filter(|w| w[0] && !w[1]).count();
+        t.check("dashed line has gaps", gaps >= 5, format!("{gaps} dashes"));
+        let _ = out.save(dir.join("shapes_dashes.png"));
+    }
+    // Numbers are centred in numbered markers (measured on the drawn ink).
+    {
+        let mut worst = 0.0f32;
+        for (n, style) in [(1u32, NumberStyle::Numeric), (8, NumberStyle::Numeric), (12, NumberStyle::Numeric), (7, NumberStyle::Letters), (4, NumberStyle::Roman)] {
+            let bg = RgbaImage::from_pixel(200, 200, Rgba([0, 0, 0, 255]));
+            let mut ms = Style::default();
+            ms.fill = [200, 30, 30, 255];
+            ms.border = true;
+            ms.border_color = [0, 0, 0, 255];
+            ms.border_width = 4.0;
+            ms.number_style = style;
+            let m = Annotation::new(1, Shape::Marker { center: P::new(100.0, 100.0), radius: 50.0, number: n }, ms);
+            let out = crate::render::flatten(&bg, &[m], 200, 200, imaging::Filter::Lanczos, true);
+            // Ink = light pixels inside the circle.
+            let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for (x, y, p) in out.enumerate_pixels() {
+                let d = ((x as f32 - 100.0).powi(2) + (y as f32 - 100.0).powi(2)).sqrt();
+                if d < 40.0 && p.0[1] > 160 {
+                    x0 = x0.min(x as f32);
+                    y0 = y0.min(y as f32);
+                    x1 = x1.max(x as f32);
+                    y1 = y1.max(y as f32);
+                }
+            }
+            let (cx, cy) = ((x0 + x1) / 2.0 + 0.5, (y0 + y1) / 2.0 + 0.5);
+            worst = worst.max((cx - 100.0).abs()).max((cy - 100.0).abs());
+        }
+        t.check("marker numbers centred", worst <= 1.5, format!("worst offset {worst:.2} px"));
+    }
+    // Duplicate finder.
+    {
+        use crate::duplicates::*;
+        let dd = dir.join("dups");
+        let _ = std::fs::create_dir_all(dd.join("sub"));
+        std::fs::copy(src.join("photo_a.jpg"), dd.join("a.jpg")).unwrap();
+        std::fs::copy(src.join("photo_a.jpg"), dd.join("sub").join("a_copy.jpg")).unwrap();
+        std::fs::copy(out.join("photo_a_800.jpg"), dd.join("a_small.jpg")).unwrap();
+        // A visually different picture (mirrored gradient with stripes).
+        let mut other = image::imageops::flip_horizontal(&img);
+        for (x, _, p) in other.enumerate_pixels_mut() {
+            if (x / 40) % 2 == 0 {
+                p.0 = [p.0[1], p.0[2], p.0[0], 255];
+            }
+        }
+        let _ = imaging::encode(&other, &EncodeSettings { format: OutFormat::Heic, ..Default::default() }, &Metadata::default())
+            .and_then(|b| imaging::write_atomic(&dd.join("other.heic"), &b));
+        let prog = || Progress {
+            stage: std::sync::Mutex::new(String::new()),
+            total: Default::default(),
+            done: Default::default(),
+            cancel: Default::default(),
+            finished: Default::default(),
+            result: std::sync::Mutex::new(None),
+        };
+        let mut o = Options { folders: vec![dd.clone()], ..Default::default() };
+        let r = find(&o, &prog()).unwrap_or_default();
+        t.check("duplicates: identical", r.len() == 1 && r[0].len() == 2, format!("{} group(s)", r.len()));
+        o.criteria = vec![Criterion::Similar];
+        let r = find(&o, &prog()).unwrap_or_default();
+        t.check("duplicates: similar (resized copy)", r.len() == 1 && r[0].len() == 3, format!("{:?}", r.iter().map(|g| g.len()).collect::<Vec<_>>()));
+        o.criteria = vec![Criterion::Size];
+        let r = find(&o, &prog()).unwrap_or_default();
+        t.check("duplicates: same size", r.len() == 1, String::new());
+        o.criteria = vec![Criterion::Similar, Criterion::Size];
+        let r = find(&o, &prog()).unwrap_or_default();
+        t.check("duplicates: similar AND same size (combined)", r.len() == 1 && r[0].len() == 2, format!("{:?}", r.iter().map(|g| g.len()).collect::<Vec<_>>()));
+        o.criteria = vec![Criterion::Name, Criterion::Size];
+        let r = find(&o, &prog()).unwrap_or_default();
+        t.check("duplicates: name AND size (combined)", r.is_empty(), String::new());
+        o.recursive = false;
+        o.criteria = vec![Criterion::Identical];
+        let r = find(&o, &prog());
+        t.check("duplicates: without subfolders", r.map(|g| g.is_empty()).unwrap_or(false), String::new());
+    }
+    // Interrupted write recovery: a leftover .tmp is found.
+    std::fs::copy(&pvp, crate::project::sidecar(&pvp2, "tmp")).unwrap();
+    t.check("recovery candidates found", !crate::project::recovery_candidates(&pvp2).is_empty(), String::new());
+
+    // Explorer right-click commands: the registered command lines start the right function.
+    {
+        let exe = std::path::PathBuf::from("C:\\Program Files\\NinjaSight Pro\\NinjaSightPro.exe");
+        let pic = dir.join("samples").join("photo à b.jpg");
+        let folder = dir.join("samples");
+        // Splits a command line like Windows does for simple quoted arguments.
+        let split = |cmd: &str| -> Vec<std::ffi::OsString> {
+            let mut out = Vec::new();
+            let mut cur = String::new();
+            let mut quoted = false;
+            for c in cmd.chars() {
+                match c {
+                    '"' => quoted = !quoted,
+                    ' ' if !quoted => {
+                        if !cur.is_empty() {
+                            out.push(std::ffi::OsString::from(std::mem::take(&mut cur)));
+                        }
+                    }
+                    _ => cur.push(c),
+                }
+            }
+            if !cur.is_empty() {
+                out.push(cur.into());
+            }
+            out
+        };
+        for (name, cmd) in crate::explorer::context_commands(&exe) {
+            let target = if name == "batch" || name == "dups" { &folder } else { &pic };
+            let line = cmd.replace("%1", &target.display().to_string());
+            let args = split(&line);
+            let first_ok = args.first().map(|a| std::path::Path::new(a) == exe).unwrap_or(false);
+            let o = crate::parse_start(&args[1..]);
+            let ok = first_ok
+                && match name.as_str() {
+                    "open" => o.files == vec![pic.clone()] && !o.resize && !o.batch && o.shot.is_none(),
+                    "resize" => o.files == vec![pic.clone()] && o.resize && !o.batch,
+                    "batch" => o.files == vec![folder.clone()] && o.batch,
+                    "dups" => o.files == vec![folder.clone()] && o.show.as_deref() == Some("dups") && !o.batch,
+                    s => s.strip_prefix("shot-").map(|m| o.shot.as_deref() == Some(m) && o.files.is_empty()).unwrap_or(false),
+                };
+            t.check(&format!("right-click command “{name}”"), ok, line);
+        }
+        let mut io = crate::explorer::IntegrationOptions::default();
+        io.context_shot = false;
+        io.pvp = false;
+        let flags: Vec<String> = crate::explorer::integration_args(&io).split_whitespace().map(String::from).collect();
+        t.check("all-users installer keeps the integration choices", crate::explorer::integration_from_args(&flags) == io, crate::explorer::integration_args(&io));
+    }
+
+    // Direct screenshot: real resolution and ratio snapping.
+    {
+        let (seen, real) = crate::shotnative::resolution_check();
+        t.check("screenshot captures real screen pixels (not scaled down)", seen > 0 && seen as u32 == real, format!("capture width {seen} px, display mode {real} px"));
+        {
+            use crate::shotnative::wrap_parts;
+            let parts = ["a", "b", "c", "d"];
+            let w = [300, 200, 250, 400];
+            let fit = wrap_parts(&parts, &w, 20, 600);
+            let roomy = wrap_parts(&parts, &w, 20, 2000);
+            let oversized = wrap_parts(&["x", "y"], &[900, 100], 20, 600);
+            t.check(
+                "screenshot hint wraps to fit the monitor",
+                fit == vec![vec![0, 1], vec![2], vec![3]] && roomy == vec![vec![0, 1, 2, 3]] && oversized == vec![vec![0], vec![1]],
+                format!("{fit:?} {roomy:?} {oversized:?}"),
+            );
+        }
+        let (x0, y0, x1, y1, l) = crate::shotnative::shape_rect((100, 100), (400, 302), false, crate::shotnative::Snap::Free);
+        t.check("left-button drag stays free (no snapping)", l.is_none() && x1 - x0 == 300 && y1 - y0 == 202, format!("{}×{} {l:?}", x1 - x0, y1 - y0));
+        let (x0, y0, x1, y1, l) = crate::shotnative::shape_rect((100, 100), (400, 302), false, crate::shotnative::Snap::Ratio);
+        t.check("right-button drag snaps to 3:2", l == Some("3:2") && x1 - x0 == 300 && y1 - y0 == 200 && (x0, y0) == (100, 100), format!("{}×{} {l:?}", x1 - x0, y1 - y0));
+        let (x0, y0, x1, y1, l) = crate::shotnative::shape_rect((500, 500), (300, 420), true, crate::shotnative::Snap::Free);
+        t.check("Shift makes a square (dragging up-left)", l == Some("1:1") && x1 - x0 == 80 && y1 - y0 == 80 && (x1, y1) == (500, 500), format!("{}×{}", x1 - x0, y1 - y0));
+        let (_, _, _, _, l) = crate::shotnative::shape_rect((0, 0), (437, 291), false, crate::shotnative::Snap::Ratio);
+        t.check("free size when far from a photo ratio", l.is_none() || l == Some("3:2"), format!("{l:?}"));
+        let (x0, y0, x1, y1, l) = crate::shotnative::shape_rect((0, 0), (640, 182), false, crate::shotnative::Snap::Ratio);
+        t.check("right-button drag snaps to 32:9", l == Some("32:9") && x1 - x0 == 640 && y1 - y0 == 180 && (x0, y0) == (0, 0), format!("{}×{} {l:?}", x1 - x0, y1 - y0));
+        let (x0, y0, x1, y1, l) = crate::shotnative::shape_rect((0, 0), (420, 590), false, crate::shotnative::Snap::Paper);
+        t.check("middle-button drag gives A4 portrait", l.map(|l| l.starts_with("A4") && l.ends_with("portrait")).unwrap_or(false) && x1 - x0 == 420 && y1 - y0 == 594, format!("{}×{} {l:?}", x1 - x0, y1 - y0));
+        let (_, _, x1, y1, l) = crate::shotnative::shape_rect((0, 0), (550, 425), false, crate::shotnative::Snap::Paper);
+        {
+            use crate::shotnative::{adjust_rect, handle_at};
+            let r = (100, 100, 300, 200);
+            let grabs: Vec<Option<u8>> = [(100, 100), (200, 100), (300, 100), (300, 150), (300, 200), (200, 200), (100, 200), (100, 150), (200, 150)].iter().map(|&p| handle_at(r, p, 8)).collect();
+            t.check("screenshot area has 8 grab points", grabs == vec![Some(0), Some(1), Some(2), Some(3), Some(4), Some(5), Some(6), Some(7), None], format!("{grabs:?}"));
+            let moved = adjust_rect(8, r, 50, -30, (1000, 800));
+            t.check("screenshot area moves with the left button", moved == (150, 70, 350, 170), format!("{moved:?}"));
+            let kept = adjust_rect(8, r, 5000, 5000, (1000, 800));
+            t.check("moved area stays on the screen", kept == (800, 700, 1000, 800), format!("{kept:?}"));
+            let br = adjust_rect(4, r, 40, 25, (1000, 800));
+            let left = adjust_rect(7, r, -20, 99, (1000, 800));
+            let top = adjust_rect(1, r, 99, 30, (1000, 800));
+            t.check("grab points resize the area", br == (100, 100, 340, 225) && left == (80, 100, 300, 200) && top == (100, 130, 300, 200), format!("{br:?} {left:?} {top:?}"));
+            let flipped = adjust_rect(3, r, -300, 0, (1000, 800));
+            {
+                use crate::shotnative::{adjust_rect_keep, label_ratio};
+                // 160 × 90 area (16:9): corner, edge and screen limit keep the ratio.
+                let q = (100, 100, 260, 190);
+                let k = label_ratio("16:9").unwrap_or(0.0);
+                let corner = adjust_rect_keep(4, q, 160, 10, (1000, 800), k);
+                let edge = adjust_rect_keep(5, q, 0, 90, (1000, 800), k);
+                let limit = adjust_rect_keep(4, q, 5000, 5000, (1000, 800), k);
+                let ok_ratio = |r: (i32, i32, i32, i32)| ((r.2 - r.0) as f32 / (r.3 - r.1) as f32 - 16.0 / 9.0).abs() < 0.02;
+                t.check(
+                    "Keep ratio: grab points keep 16:9",
+                    corner == (100, 100, 420, 280) && edge.1 == 100 && edge.3 == 280 && ok_ratio(edge) && ok_ratio(limit) && limit.2 <= 1000 && limit.3 <= 800,
+                    format!("{corner:?} {edge:?} {limit:?}"),
+                );
+                let a4 = label_ratio("A4 / A3 / A5 · portrait").unwrap_or(0.0);
+                t.check("paper labels know their ratio", (a4 - 210.0 / 297.0).abs() < 1e-4, format!("{a4}"));
+            }
+            t.check("dragging an edge past the other flips the area", flipped == (0, 100, 100, 200), format!("{flipped:?}"));
+        }
+        {
+            use crate::sphere::{Span, centre_of_view, lon_lat, project};
+            let canvas = eframe::egui::Rect::from_min_size(eframe::egui::Pos2::ZERO, eframe::egui::vec2(1600.0, 1000.0));
+            let c = centre_of_view(Span::Full360, 0.0, 0.0, canvas);
+            t.check("spherical view: the middle of the panorama is in front", c.map(|p| (p - canvas.center()).length() < 0.5).unwrap_or(false), format!("{c:?}"));
+            // Looking 90° right brings the point at 3/4 of the width to the middle.
+            let (lon, lat) = lon_lat(Span::Full360, 0.75, 0.5);
+            let r = project(lon, lat, std::f32::consts::FRAC_PI_2, 0.0, 75.0, canvas.center(), canvas.size());
+            let behind = project(lon_lat(Span::Full360, 0.0, 0.5).0, 0.0, 0.0, 0.0, 75.0, canvas.center(), canvas.size());
+            t.check("spherical view: turning right shows the right side, the back is hidden", r.map(|p| (p - canvas.center()).length() < 0.5).unwrap_or(false) && behind.is_none(), format!("{r:?} {behind:?}"));
+            // 180°: the right edge of the picture is 90° to the right; looking up puts the zenith ahead.
+            let (l180, _) = lon_lat(Span::Half180, 1.0, 0.5);
+            let up = project(0.0, std::f32::consts::FRAC_PI_2 - 0.001, 0.0, std::f32::consts::FRAC_PI_2 - 0.01, 75.0, canvas.center(), canvas.size());
+            {
+                use crate::sphere::classify;
+                let xmp360 = br#"<x:xmpmeta><rdf:Description GPano:ProjectionType="equirectangular" GPano:FullPanoWidthPixels="8000" GPano:CroppedAreaImageWidthPixels="8000"/></x:xmpmeta>"#;
+                let xmp180 = b"<GPano:ProjectionType>equirectangular</GPano:ProjectionType><GPano:FullPanoWidthPixels>7680</GPano:FullPanoWidthPixels><GPano:CroppedAreaImageWidthPixels>3840</GPano:CroppedAreaImageWidthPixels>";
+                let r = [
+                    classify(xmp360, "PANO_0001.jpg", Some((8000, 4000))),
+                    classify(xmp180, "camera.jpg", Some((3840, 3840))),
+                    classify(b"", "beach.jpg", Some((4096, 2048))),
+                    classify(b"", "photo.jpg", Some((1600, 1200))),
+                    classify(b"", "IMG_0180.jpg", Some((1000, 500))),
+                    classify(b"", "trip_vr180.jpg", Some((3000, 3000))),
+                ];
+                use crate::sphere::Span::*;
+                let want = [Some(Full360), Some(Half180), Some(Full360), None, None, Some(Half180)];
+                t.check("180° / 360° pictures are recognised (metadata, shape, name)", r == want, format!("{r:?}"));
+                let long: String = (1..=30).map(|i| format!("line {i}\n")).collect();
+                let (s, cut) = crate::updates::short_notes(&long, 5);
+                let (s2, cut2) = crate::updates::short_notes("one\ntwo", 5);
+                t.check("long release notes are shortened (no scrolling)", cut && s.lines().count() == 6 && !cut2 && s2 == "one\ntwo", format!("{s:?}"));
+            }
+            t.check("spherical view 180°: edges at ±90°, looking up shows the top", (l180 - std::f32::consts::FRAC_PI_2).abs() < 1e-5 && up.map(|p| (p - canvas.center()).length() < 20.0).unwrap_or(false), format!("{l180} {up:?}"));
+        }
+        t.check("middle-button drag gives Letter landscape", l == Some("Letter · landscape") && x1 == 550 && y1 == 425, format!("{x1}×{y1} {l:?}"));
+    }
+
+    // Background screenshot helper: markers and stop signal work between processes.
+    {
+        let name = format!("NinjaSightPro.SelfTest.{}", std::process::id());
+        let before = crate::winsys::marker_exists(&name);
+        let first = crate::winsys::hold_marker(&name);
+        let second = crate::winsys::hold_marker(&name);
+        t.check("helper runs only once (marker)", !before && first && !second && crate::winsys::marker_exists(&name), format!("{before} {first} {second}"));
+        let sig = format!("{name}.Stop");
+        let h = crate::winsys::create_signal(&sig);
+        let quiet = !crate::winsys::signal_raised(h);
+        crate::winsys::raise_signal(&sig);
+        t.check("helper stop signal", quiet && crate::winsys::signal_raised(h), String::new());
+        t.check("default screenshot keys are valid", crate::winsys::Hotkey::parse(&crate::settings::ShotSettings::default().hotkey).is_some(), crate::settings::ShotSettings::default().hotkey);
+    }
+
+    // The screenshot shortcut comes back by itself once the helper process lets it go.
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey};
+        unsafe {
+            let held = RegisterHotKey(std::ptr::null_mut(), 7, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, 0x86) != 0;
+            let _ = crate::winsys::start_hotkey_thread_opt(Some(crate::winsys::Hotkey { ctrl: true, alt: true, shift: true, win: false, vk: 0x86 }), None);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let refused = !crate::winsys::hotkey_registered();
+            UnregisterHotKey(std::ptr::null_mut(), 7);
+            let mut back = false;
+            for _ in 0..30 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                if crate::winsys::hotkey_registered() {
+                    back = true;
+                    break;
+                }
+            }
+            t.check("screenshot shortcut is taken back by itself once released", refused && back, format!("helper held it {held}, refused {refused}, back {back}"));
+        }
+        crate::winsys::set_hotkey(None);
+    }
+
+    // Spotlights: the rest of the picture is darkened once, however many areas there are.
+    {
+        use crate::annot::{Annotation, HighlightMode, P, R, Shape, Style};
+        let base = image::RgbaImage::from_pixel(200, 100, image::Rgba([200, 200, 200, 255]));
+        let st = Style { fill: [0, 0, 0, 150], ..Style::default() };
+        let spot = |x: f32, round: bool| Annotation::new(1, Shape::Highlight { rect: R { x, y: 20.0, w: 40.0, h: 40.0 }, mode: if round { HighlightMode::SpotlightRound } else { HighlightMode::Spotlight } }, st.clone());
+        let one = crate::render::flatten(&base, &[spot(10.0, false)], 200, 100, crate::imaging::Filter::Lanczos, true);
+        let three = crate::render::flatten(&base, &[spot(10.0, false), spot(80.0, true), spot(140.0, false)], 200, 100, crate::imaging::Filter::Lanczos, true);
+        let (o, th) = (one.get_pixel(190, 5).0[0], three.get_pixel(190, 5).0[0]);
+        t.check("spotlights darken the rest only once", o == th && o < 200, format!("outside {o} vs {th}"));
+        t.check("spotlight area stays bright", three.get_pixel(30, 40).0[0] == 200 && three.get_pixel(100, 40).0[0] == 200, String::new());
+        t.check("round spotlight corner is shaded", three.get_pixel(81, 21).0[0] < 200, format!("{}", three.get_pixel(81, 21).0[0]));
+
+        // Watermark patterns change the picture.
+        let mut wm = crate::watermark::Watermark { enabled: true, ..Default::default() };
+        for pat in crate::watermark::WmPattern::ALL {
+            wm.pattern = pat;
+            let mut img = image::RgbaImage::from_pixel(400, 300, image::Rgba([20, 20, 20, 255]));
+            crate::watermark::apply(&mut img, &wm);
+            let changed = img.pixels().filter(|p| p.0[0] > 40).count();
+            t.check(&format!("watermark {}", pat.label()), changed > 50, format!("{changed} px"));
+        }
+
+        // Pen: normalize keeps the ends, vectorize keeps the shape with a clean curve.
+        let wobbly: Vec<P> = (0..200).map(|i| P::new(i as f32, 50.0 + if i % 2 == 0 { 1.5 } else { -1.5 })).collect();
+        let n = crate::annot::pen_normalize(&wobbly, 1.0);
+        let jitter = n[10..n.len() - 10].iter().map(|p| (p.y - 50.0).abs()).fold(0.0f32, f32::max);
+        t.check("pen normalize smooths tremor", jitter < 0.6 && n[0].dist(wobbly[0]) < 0.01, format!("max jitter {jitter:.2}"));
+        let v = crate::annot::pen_vectorize(&wobbly, 1.0);
+        t.check("pen vectorize keeps the ends", v.first().unwrap().dist(wobbly[0]) < 2.0 && v.last().unwrap().dist(*wobbly.last().unwrap()) < 2.0, format!("{} points", v.len()));
+
+        // Vectorized pen: a curve with handles that can be dragged.
+        {
+            use crate::annot::{Annotation, Handle, Shape, Style};
+            let wave: Vec<P> = (0..300).map(|i| P::new(i as f32 * 2.0, 200.0 + (i as f32 * 0.05).sin() * 80.0)).collect();
+            let curve = crate::annot::pen_curve(&wave, 1.0);
+            let mut a = Annotation::new(1, Shape::Pen { points: crate::annot::sample_curve(&curve, 1.0) }, Style::default());
+            a.curve = curve.clone();
+            let hs = crate::annot::handles(&a, 10.0);
+            let nodes = hs.iter().filter(|(h, _)| matches!(h, Handle::Node(_))).count();
+            let ctls = hs.iter().filter(|(h, _)| matches!(h, Handle::CtlIn(_) | Handle::CtlOut(_))).count();
+            t.check("vectorized pen shows curve points and handles", nodes >= 3 && nodes < 60 && ctls == 2 * nodes - 2, format!("{nodes} points, {ctls} handles"));
+            let follows = wave.iter().step_by(10).all(|p| a.hit(*p, 6.0));
+            t.check("the curve follows the stroke", follows, String::new());
+            // Drag the outgoing handle of point 1: the curve bends, the incoming handle stays opposite.
+            let orig = a.clone();
+            let n1 = curve[1];
+            let target = P::new(n1.c_out.x + 40.0, n1.c_out.y - 60.0);
+            crate::annot::drag_curve(&mut a, &orig, Handle::CtlOut(1), target, false);
+            let n = a.curve[1];
+            let v_out = P::new(n.c_out.x - n.p.x, n.c_out.y - n.p.y);
+            let v_in = P::new(n.c_in.x - n.p.x, n.c_in.y - n.p.y);
+            let cross = v_out.x * v_in.y - v_out.y * v_in.x;
+            let dot = v_out.x * v_in.x + v_out.y * v_in.y;
+            let moved = match (&a.shape, &orig.shape) {
+                (Shape::Pen { points: p1 }, Shape::Pen { points: p0 }) => p1 != p0,
+                _ => false,
+            };
+            t.check("dragging a handle bends the curve, smoothly", moved && n.c_out.dist(target) < 0.01 && cross.abs() < 1e-2 * (v_out.dist(P::new(0.0, 0.0)) * v_in.dist(P::new(0.0, 0.0))).max(1.0) && dot < 0.0, format!("cross {cross:.3}"));
+            // Moving a point carries its handles; the whole stroke can still be moved.
+            let orig = a.clone();
+            let to = P::new(orig.curve[2].p.x + 30.0, orig.curve[2].p.y);
+            crate::annot::drag_curve(&mut a, &orig, Handle::Node(2), to, false);
+            t.check("dragging a curve point carries its handles", (a.curve[2].c_in.x - orig.curve[2].c_in.x - 30.0).abs() < 0.01, String::new());
+            let before = a.curve[0].p;
+            a.translate(P::new(5.0, 7.0));
+            t.check("moving the stroke moves its curve", a.curve[0].p.dist(P::new(before.x + 5.0, before.y + 7.0)) < 0.01, String::new());
+            let json = serde_json::to_string(&a).unwrap_or_default();
+            let back: Option<Annotation> = serde_json::from_str(&json).ok();
+            t.check("the curve is saved in projects", back.map(|b| b.curve == a.curve).unwrap_or(false), String::new());
+
+            // Ctrl: lines turn in 15° steps around their other end.
+            let mut l = Annotation::new(2, Shape::Line { a: P::new(0.0, 0.0), b: P::new(100.0, 37.0) }, Style::default());
+            crate::annot::snap_angle_ctrl(&mut l, Handle::End);
+            let ang = match &l.shape {
+                Shape::Line { a, b } => (b.y - a.y).atan2(b.x - a.x).to_degrees(),
+                _ => 0.0,
+            };
+            t.check("Ctrl turns lines in 15° steps", (ang / 15.0 - (ang / 15.0).round()).abs() < 1e-3, format!("{ang:.2}°"));
+        }
+
+        // Collage file names follow the pattern from the settings.
+        let cs = crate::settings::CollageSettings { pattern: "Board {count} {layout}".into(), ..Default::default() };
+        t.check("collage name pattern", cs.file_name(1, 3, "grid", "jpg") == "Board 3 grid.jpg", cs.file_name(1, 3, "grid", "jpg"));
+
+        // Patch: a dark blemish is replaced from a clean area with matching colour.
+        let mut img = image::RgbaImage::from_fn(200, 100, |x, _| image::Rgba([(100 + x / 4) as u8, 120, 140, 255]));
+        for y in 40..50 {
+            for x in 40..50 {
+                img.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
+            }
+        }
+        let fixed = crate::retouch::patch_apply(&img, R { x: 36.0, y: 36.0, w: 18.0, h: 18.0 }, P::new(0.0, 30.0));
+        let c = fixed.get_pixel(45, 45).0;
+        t.check("patch removes the blemish", (c[0] as i32 - 111).abs() < 8 && (c[1] as i32 - 120).abs() < 8, format!("{c:?}"));
+
+        // Brush patch: a painted (round) area, replaced only when asked.
+        let mut mask = image::GrayImage::new(200, 100);
+        for y in 0..100u32 {
+            for x in 0..200u32 {
+                let d = ((x as f32 - 45.0).powi(2) + (y as f32 - 45.0).powi(2)).sqrt();
+                if d < 9.0 {
+                    mask.put_pixel(x, y, image::Luma([255]));
+                }
+            }
+        }
+        let (x0, y0, crop) = crate::retouch::patch_apply_mask(&img, &mask, (36, 36, 54, 54), P::new(0.0, 30.0));
+        let c = crop.get_pixel(45 - x0, 45 - y0).0;
+        t.check("brush patch removes the blemish", (c[0] as i32 - 111).abs() < 8 && (c[1] as i32 - 120).abs() < 8, format!("{c:?}"));
+    }
+
+    // New in this round: upscaling, sharpness, HDR fix, arrow styles, dates, estimates.
+    {
+        let small = sample(400, 300, 3);
+        let up = imaging::upscale_enhanced(&small, 2.0, 50.0);
+        t.check("upscale 2x", up.dimensions() == (800, 600), format!("{:?}", up.dimensions()));
+        let up3 = imaging::upscale_enhanced(&small, 3.0, 50.0);
+        t.check("upscale 3x", up3.dimensions() == (1200, 900), format!("{:?}", up3.dimensions()));
+        // A washed-out picture (grey blacks, low contrast) gets deeper blacks after the HDR fix.
+        let washed = image::RgbaImage::from_fn(300, 200, |x, y| {
+            let v = 90 + ((x + y) % 120) as u8;
+            image::Rgba([v, v.saturating_add(4), v.saturating_add(8), 255])
+        });
+        let fixed = crate::edit::hdr_fix(&washed).apply(&washed);
+        let min_before = washed.pixels().map(|p| p.0[0]).min().unwrap_or(0);
+        let min_after = fixed.pixels().map(|p| p.0[0]).min().unwrap_or(0);
+        t.check("HDR screenshot fix deepens blacks", min_after + 40 < min_before, format!("{min_before} -> {min_after}"));
+        // ...but never burns colours: a saturated red stays unclipped and close in hue.
+        let colourful = image::RgbaImage::from_fn(300, 200, |x, y| {
+            let v = 60 + ((x + y) % 150) as u8;
+            if x < 150 { image::Rgba([v.saturating_add(40), v / 2, v / 3, 255]) } else { image::Rgba([v, v, v, 255]) }
+        });
+        let out = crate::edit::hdr_fix(&colourful).apply(&colourful);
+        let blown = out.pixels().zip(colourful.pixels()).filter(|(o, i)| o.0[0] == 255 && i.0[0] < 230).count();
+        let crushed = out.pixels().zip(colourful.pixels()).filter(|(o, i)| o.0[1] == 0 && i.0[1] > 60).count();
+        let off = crate::edit::hdr_fix_strength(&washed, 0.0);
+        let strong = crate::edit::hdr_fix_strength(&washed, 100.0).apply(&washed);
+        let min_strong = strong.pixels().map(|p| p.0[0]).min().unwrap_or(0);
+        t.check("HDR slider: 0 = off, 100 stronger than 50", off.is_identity() && min_strong < min_after, format!("min {min_after} (50) → {min_strong} (100)"));
+        t.check("HDR screenshot fix does not burn colours", blown == 0 && crushed == 0, format!("{blown} blown, {crushed} crushed"));
+        let mut sharp = small.clone();
+        imaging::sharpen_smart(&mut sharp, 60.0);
+        t.check("sharpness changes edges", sharp != small, String::new());
+        let mut st = crate::annot::Style::default();
+        for h in crate::annot::ArrowHead::CHOICES {
+            st.arrow_head = h;
+            st.taper = h == crate::annot::ArrowHead::Barbed;
+            let parts = crate::annot::arrow_parts(P::new(0.0, 0.0), P::new(200.0, 50.0), &st, true);
+            let expect = if h == crate::annot::ArrowHead::None { 1 } else { 3 };
+            t.check(&format!("arrow tip {h:?}"), parts.len() == expect, format!("{} parts", parts.len()));
+        }
+        // Batch: keep original dates, upscale, estimate.
+        let bdir = dir.join("batch-dates");
+        let _ = std::fs::create_dir_all(&bdir);
+        let srcf = bdir.join("old.png");
+        let _ = imaging::encode(&small, &EncodeSettings { format: OutFormat::Png, ..Default::default() }, &Metadata::default()).and_then(|b| imaging::write_atomic(&srcf, &b));
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000);
+        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&srcf) {
+            let _ = f.set_times(std::fs::FileTimes::new().set_modified(old));
+        }
+        let mut bs = crate::settings::BatchSettings::default();
+        bs.keep_dates = true;
+        bs.upscale = true;
+        bs.upscale_factor = 2.0;
+        bs.resize_enabled = false;
+        bs.encode.format = OutFormat::Jpeg;
+        let item = batch::QueueItem { path: srcf.clone(), root: Some(bdir.clone()), size: 0 };
+        let est = batch::estimate_one(&bs, &item);
+        let r = batch::process_one(&bs, &item, 0);
+        match &r {
+            Ok(batch::ItemState::Done { output, w, h, bytes }) => {
+                t.check("batch upscale 2x", (*w, *h) == (800, 600), format!("{w}x{h}"));
+                let m = std::fs::metadata(output).and_then(|m| m.modified()).ok();
+                t.check("batch keeps original date", m == Some(old), format!("{m:?}"));
+                let e = est.as_ref().copied().unwrap_or(0) as f64;
+                t.check("batch size estimate close", e > *bytes as f64 * 0.4 && e < *bytes as f64 * 2.5, format!("estimate {e} vs real {bytes}"));
+            }
+            other => t.check("batch upscale/dates", false, format!("{other:?}")),
+        }
+        // Batch "Replace the original files": the file keeps its dates, attributes,
+        // EXIF (with the new pixel size) and its other metadata (XMP).
+        {
+            let rf = bdir.join("replace_me.jpg");
+            // EXIF: IFD0 = Orientation 1 + Exif sub-IFD pointer; sub-IFD = PixelX/YDimension 400 × 300.
+            let mut ex: Vec<u8> = b"II*\0".to_vec();
+            ex.extend_from_slice(&8u32.to_le_bytes());
+            let entry = |v: &mut Vec<u8>, tag: u16, typ: u16, val: u32| {
+                v.extend_from_slice(&tag.to_le_bytes());
+                v.extend_from_slice(&typ.to_le_bytes());
+                v.extend_from_slice(&1u32.to_le_bytes());
+                v.extend_from_slice(&val.to_le_bytes());
+            };
+            ex.extend_from_slice(&2u16.to_le_bytes());
+            entry(&mut ex, 0x0112, 3, 1);
+            entry(&mut ex, 0x8769, 4, 38);
+            ex.extend_from_slice(&0u32.to_le_bytes());
+            ex.extend_from_slice(&2u16.to_le_bytes());
+            entry(&mut ex, 0xA002, 4, 400);
+            entry(&mut ex, 0xA003, 4, 300);
+            ex.extend_from_slice(&0u32.to_le_bytes());
+            let meta = Metadata { exif: Some(ex), ..Default::default() };
+            let jpg = imaging::encode(&small, &EncodeSettings { format: OutFormat::Jpeg, ..Default::default() }, &meta).unwrap_or_default();
+            // An XMP block right after the start of the JPEG.
+            let xmp = b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta>NINJA-XMP-TEST</x:xmpmeta>";
+            let mut with_xmp = jpg[..2].to_vec();
+            with_xmp.extend_from_slice(&[0xFF, 0xE1]);
+            with_xmp.extend_from_slice(&((xmp.len() + 2) as u16).to_be_bytes());
+            with_xmp.extend_from_slice(xmp);
+            with_xmp.extend_from_slice(&jpg[2..]);
+            let _ = std::fs::write(&rf, &with_xmp);
+            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&rf) {
+                let _ = f.set_times(std::fs::FileTimes::new().set_modified(old).set_accessed(old));
+            }
+            let before = std::fs::metadata(&rf).ok();
+            #[cfg(windows)]
+            let wpath: Vec<u16> = {
+                use std::os::windows::ffi::OsStrExt;
+                rf.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+            };
+            #[cfg(windows)]
+            unsafe {
+                use windows_sys::Win32::Storage::FileSystem::*;
+                SetFileAttributesW(wpath.as_ptr(), FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_ARCHIVE);
+            }
+            let mut rs = crate::settings::BatchSettings::default();
+            rs.output = crate::settings::OutputMode::Replace;
+            rs.keep_dates = false;
+            rs.upscale = true;
+            rs.upscale_factor = 2.0;
+            rs.resize_enabled = false;
+            rs.encode.format = OutFormat::Original;
+            rs.encode.keep_exif = false; // replacing keeps it anyway
+            let item = batch::QueueItem { path: rf.clone(), root: Some(bdir.clone()), size: 0 };
+            let r = batch::process_one(&rs, &item, 0);
+            let after = std::fs::metadata(&rf).ok();
+            let same_dates = match (&before, &after) {
+                (Some(b), Some(a)) => b.modified().ok() == a.modified().ok() && b.created().ok() == a.created().ok(),
+                _ => false,
+            };
+            #[cfg(windows)]
+            let attrs_kept = unsafe {
+                use windows_sys::Win32::Storage::FileSystem::*;
+                let a = GetFileAttributesW(wpath.as_ptr());
+                let ok = a != INVALID_FILE_ATTRIBUTES && a & FILE_ATTRIBUTE_READONLY != 0 && a & FILE_ATTRIBUTE_HIDDEN != 0;
+                SetFileAttributesW(wpath.as_ptr(), FILE_ATTRIBUTE_NORMAL);
+                ok
+            };
+            #[cfg(not(windows))]
+            let attrs_kept = true;
+            let bytes = std::fs::read(&rf).unwrap_or_default();
+            let replaced = matches!(&r, Ok(batch::ItemState::Done { output, w: 800, h: 600, .. }) if *output == rf);
+            t.check("Replace originals: same file, new picture", replaced && bytes != with_xmp, format!("{r:?}"));
+            t.check("Replace originals keeps created / modified dates", same_dates, format!("{:?} → {:?}", before.and_then(|m| m.modified().ok()), after.as_ref().and_then(|m| m.modified().ok())));
+            t.check("Replace originals keeps the file attributes (read-only, hidden)", attrs_kept, String::new());
+            let xmp_kept = bytes.windows(14).any(|w| w == b"NINJA-XMP-TEST");
+            let dims = exif::Reader::new().read_from_container(&mut std::io::Cursor::new(&bytes)).ok().map(|e| {
+                let g = |tag| e.get_field(tag, exif::In::PRIMARY).and_then(|f| f.value.get_uint(0));
+                (g(exif::Tag::PixelXDimension), g(exif::Tag::PixelYDimension))
+            });
+            t.check("Replace originals keeps EXIF (size tags updated) and XMP", xmp_kept && dims == Some((Some(800), Some(600))), format!("xmp {xmp_kept}, exif size {dims:?}"));
+        }
+        // Old photos: Repair and Colorize.
+        {
+            use crate::restore::{Hint, Progress, colorize, repair};
+            let prog = Progress::new();
+            // A yellowed black-and-white print: smooth gradient, sepia tint, dust specks.
+            let (w, h) = (240u32, 180u32);
+            let mut old = image::RgbaImage::new(w, h);
+            for (x, y, p) in old.enumerate_pixels_mut() {
+                let v = 0.35 + 0.3 * (x as f32 / w as f32) + 0.05 * (y as f32 / h as f32);
+                p.0 = [(v * 255.0 * 1.0) as u8, (v * 255.0 * 0.92) as u8, (v * 255.0 * 0.72) as u8, 255];
+            }
+            let specks = [(40u32, 40u32, true), (120, 90, true), (200, 60, false), (80, 140, true), (160, 130, false)];
+            for &(x, y, dark) in &specks {
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        old.put_pixel(x + dx, y + dy, if dark { image::Rgba([15, 12, 10, 255]) } else { image::Rgba([250, 248, 240, 255]) });
+                    }
+                }
+            }
+            let (fixed, rep) = repair(&old, &prog);
+            let neutral = fixed.pixels().all(|p| p.0[0] == p.0[1] && p.0[1] == p.0[2]);
+            let around = |x: u32, y: u32| fixed.get_pixel(x + 5, y).0[0] as i32;
+            let gone = specks.iter().all(|&(x, y, _)| (fixed.get_pixel(x, y).0[0] as i32 - around(x, y)).abs() < 30);
+            t.check("Repair: a yellowed print becomes neutral black-and-white", rep.monochrome && neutral, format!("monochrome {}", rep.monochrome));
+            t.check("Repair: dust specks are removed", gone && rep.spot_pixels >= 16, format!("{} spot pixels", rep.spot_pixels));
+            let lo = fixed.pixels().map(|p| p.0[0]).min().unwrap_or(0);
+            let hi = fixed.pixels().map(|p| p.0[0]).max().unwrap_or(0);
+            t.check("Repair: faded contrast is restored", lo < 40 && hi > 215, format!("range {lo}..{hi}"));
+
+            // Sky (bright and smooth from the top) turns blue, mid greys turn warm.
+            let mut bw = image::RgbaImage::new(320, 240);
+            for (x, y, p) in bw.enumerate_pixels_mut() {
+                let v: f32 = if y < 90 {
+                    0.9 - 0.08 * (y as f32 / 90.0)
+                } else if (100..220).contains(&x) && y < 200 {
+                    0.62
+                } else {
+                    0.3 + 0.15 * (((x * 7 + y * 13) % 5) as f32 / 4.0)
+                };
+                let g = (v * 255.0) as u8;
+                p.0 = [g, g, g, 255];
+            }
+            let col = colorize(&bw, 1.0, &[], &prog);
+            let sky = col.get_pixel(160, 20).0;
+            let mid = col.get_pixel(160, 150).0;
+            t.check("Colorize: the sky turns blue, mid greys warm", sky[2] > sky[0] + 8 && mid[0] > mid[2] + 8, format!("sky {sky:?} mid {mid:?}"));
+
+            // A colour hint spreads in its area and stops at an edge.
+            let mut two = image::RgbaImage::from_pixel(200, 150, image::Rgba([150, 150, 150, 255]));
+            for y in 0..150 {
+                for x in 98..102 {
+                    two.put_pixel(x, y, image::Rgba([20, 20, 20, 255]));
+                }
+            }
+            let hint = Hint { points: vec![(30.0, 40.0), (40.0, 110.0)], width: 6.0, rgb: [220, 30, 30] };
+            let hinted = colorize(&two, 1.0, &[hint], &prog);
+            let (left, right) = (hinted.get_pixel(70, 75).0, hinted.get_pixel(150, 75).0);
+            t.check("Colorize: a colour hint fills its area and stops at the edge", left[0] as i32 - left[1] as i32 > 25 && (right[0] as i32 - right[1] as i32) < (left[0] as i32 - left[1] as i32) / 2, format!("left {left:?} right {right:?}"));
+        }
+        t.check("program names (closed before an update)", crate::winsys::is_program_name("NinjaSightPro.exe") && crate::winsys::is_program_name("ninjasight-pro.exe") && !crate::winsys::is_program_name("NinjaSightPro-Setup-1.2.17.exe") && !crate::winsys::is_program_name("explorer.exe"), String::new());
+        // Size estimate follows the JPEG quality.
+        let big = sample(1600, 1200, 4);
+        let lo = imaging::estimate_size(&big, 1600, 1200, &EncodeSettings { format: OutFormat::Jpeg, jpeg_quality: 30, ..Default::default() });
+        let hi = imaging::estimate_size(&big, 1600, 1200, &EncodeSettings { format: OutFormat::Jpeg, jpeg_quality: 95, ..Default::default() });
+        t.check("estimate follows JPEG quality", hi > lo, format!("q30 {lo} / q95 {hi}"));
+        // Symbols: every one draws something; glyphs come from installed fonts.
+        let mut missing = Vec::new();
+        let mut blank = Vec::new();
+        for def in crate::symbols::SYMBOLS {
+            if !crate::symbols::glyphs_available(def) {
+                missing.push(def.id);
+            }
+            let mut pm = tiny_skia::Pixmap::new(64, 64).unwrap();
+            crate::symbols::draw(&mut pm, def.id, 0.0, 0.0, 64.0, 64.0, def.fill, def.border, def.ink, 1.0);
+            if pm.data().chunks_exact(4).filter(|p| p[3] > 0).count() < 20 {
+                blank.push(def.id);
+            }
+        }
+        t.check(&format!("symbols draw ({})", crate::symbols::SYMBOLS.len()), blank.is_empty(), format!("blank: {blank:?}"));
+        // Contact sheet of every symbol (for a visual check).
+        let n = crate::symbols::SYMBOLS.len() as u32;
+        let cols = 12u32;
+        let cell = 88.0f32;
+        if let Some(mut sheet) = tiny_skia::Pixmap::new(cols * cell as u32, n.div_ceil(cols) * cell as u32) {
+            sheet.fill(tiny_skia::Color::from_rgba8(235, 235, 235, 255));
+            for (i, def) in crate::symbols::SYMBOLS.iter().enumerate() {
+                let (cx, cy) = ((i as u32 % cols) as f32 * cell, (i as u32 / cols) as f32 * cell);
+                crate::symbols::draw(&mut sheet, def.id, cx + 8.0, cy + 8.0, cell - 16.0, cell - 16.0, def.fill, def.border, def.ink, 1.0);
+            }
+            let _ = crate::render::rgba_from_pixmap(sheet).save(dir.join("symbols.png"));
+        }
+        t.check("symbol glyphs installed", missing.is_empty(), format!("missing glyphs (drawn as ?): {missing:?}"));
+        // Vignette darkens the corners and leaves the centre.
+        let grey = image::RgbaImage::from_pixel(400, 300, image::Rgba([200, 200, 200, 255]));
+        let st = crate::annot::Style { fill: [0, 0, 0, 200], ..Default::default() };
+        let vig = crate::annot::Annotation::new(1, Shape::Vignette { rect: R { x: 50.0, y: 40.0, w: 300.0, h: 220.0 }, softness: 0.5 }, st.clone());
+        let out = crate::render::flatten(&grey, &[vig], 400, 300, imaging::Filter::Lanczos, true);
+        let (corner, centre) = (out.get_pixel(2, 2).0[0], out.get_pixel(200, 150).0[0]);
+        t.check("vignette darkens edges only", corner < 90 && centre > 190, format!("corner {corner}, centre {centre}"));
+        // A saved picture keeps the vignette even with "Include annotations" off.
+        let grey2 = image::RgbaImage::from_pixel(200, 160, image::Rgba([128, 128, 128, 255]));
+        let st2 = crate::annot::Style { fill: [0, 0, 0, 200], ..Default::default() };
+        let vig2 = crate::annot::Annotation::new(4, Shape::Vignette { rect: R { x: 0.0, y: 0.0, w: 200.0, h: 160.0 }, softness: 0.5 }, st2);
+        let saved = crate::edit::picture_to_save(&grey2, &[vig2], false);
+        let (c2, m2) = (saved.get_pixel(2, 2).0[0], saved.get_pixel(100, 80).0[0]);
+        let rect_only = crate::annot::Annotation::new(5, Shape::Rect { rect: R { x: 20.0, y: 20.0, w: 60.0, h: 40.0 } }, crate::annot::Style::default());
+        let plain = crate::edit::picture_to_save(&grey2, &[rect_only], false);
+        t.check("saved picture keeps the vignette even without annotations", c2 < 128 && m2.abs_diff(128) <= 6 && plain == grey2, format!("corner {c2}, centre {m2}"));
+        // Magnifier copies the spot enlarged into the lens.
+        let mut spot = image::RgbaImage::from_pixel(400, 300, image::Rgba([255, 255, 255, 255]));
+        for y in 45..55 {
+            for x in 45..55 {
+                spot.put_pixel(x, y, image::Rgba([255, 0, 0, 255]));
+            }
+        }
+        let mag = crate::annot::Annotation::new(2, Shape::Magnifier { rect: R { x: 240.0, y: 100.0, w: 120.0, h: 120.0 }, source: P::new(50.0, 50.0), zoom: 4.0 }, crate::annot::Style { width: 2.0, ..Default::default() });
+        let out = crate::render::flatten(&spot, &[mag], 400, 300, imaging::Filter::Lanczos, true);
+        let lens_c = out.get_pixel(300, 160).0;
+        let lens_off = out.get_pixel(300 + 14, 160).0;
+        t.check("magnifier enlarges the spot", lens_c[0] > 200 && lens_c[1] < 60 && lens_off[1] < 60, format!("centre {lens_c:?}, 14 px off {lens_off:?}"));
+        // Number colour of markers.
+        let ms = crate::annot::Style { fill: [20, 20, 20, 255], label_color: [255, 220, 0, 255], ..Default::default() };
+        let m = crate::annot::Annotation::new(3, Shape::Marker { center: P::new(50.0, 50.0), radius: 40.0, number: 8 }, ms);
+        let sp = crate::render::render_textlike(&m, 1.0).unwrap();
+        let yellow = sp.pixmap.data().chunks_exact(4).filter(|p| p[0] > 200 && p[1] > 180 && p[2] < 60).count();
+        t.check("marker number colour", yellow > 30, format!("{yellow} yellow px"));
+        // System fonts are listed.
+        let fams = crate::fonts::families();
+        t.check("system fonts listed", fams.len() >= crate::fonts::system_fonts().len().min(5), format!("{} families", fams.len()));
+    }
+
+    println!("\n{} passed, {} failed", t.pass, t.fail);
+    if t.fail == 0 { 0 } else { 1 }
+}

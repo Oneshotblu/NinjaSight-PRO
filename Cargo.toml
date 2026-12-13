@@ -1,0 +1,60 @@
+[package]
+name = "ninjasight-pro"
+version = "1.2.27"
+edition = "2024"
+description = "NinjaSight Pro - offline photo viewer, annotation editor and batch image resizer"
+license = "MIT"
+repository = "https://github.com/Oneshotblu/NinjaSight-PRO"
+
+
+[[bin]]
+name = "ninjasight-pro"
+path = "src/main.rs"
+
+[dependencies]
+ab_glyph = "0.2.32"
+# Extra formats, all under free licences (no commercial licences):
+# AVIF = avif-parse (MPL-2.0) + rav1d (BSD-2) to read, image's ravif/rav1e (BSD) to write;
+# JPEG 2000 = dicom-toolkit-jpeg2000 (MIT/Apache) to read and write;
+# camera RAW = rawler (LGPL-2.1), saved edits go to DNG (open, royalty-free).
+# TGA, GIF and TIFF come with the image crate (MIT/Apache).
+avif-parse = "2.1.0"
+rav1d = { version = "1.1.0", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
+dicom-toolkit-jpeg2000 = { version = "0.5.0", default-features = false, features = ["std"] }
+rawler = "0.8.0"
+chrono = "0.4.45"
+crossbeam-channel = "0.5.17"
+dirs = "7.0.0"
+eframe = { version = "0.37.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow"] }
+fast_image_resize = { version = "6.1.0", features = ["image"] }
+heifer = { version = "0.5.1", default-features = true }
+image = "0.25.10"
+img-parts = "0.4.2"
+kamadak-exif = "0.6.2"
+rfd = "0.18.0"
+raw-window-handle = "0.6.2"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.1"
+tiny-skia = "0.12.0"
+webp = "0.3.1"
+zip = { version = "9.6.0", default-features = false, features = ["deflate"] }
+zune-heic = "0.5.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_UI_Shell", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Console", "Win32_Graphics_Gdi", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_System_Memory", "Win32_System_DataExchange", "Win32_System_Ole", "Win32_System_LibraryLoader", "Win32_UI_Controls", "Win32_UI_Controls_Dialogs", "Win32_Storage_Xps", "Win32_Graphics_Printing", "Win32_Networking_WinHttp", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp"] }
+winreg = "0.56.0"
+
+
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true

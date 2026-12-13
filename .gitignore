@@ -1,0 +1,22 @@
+# Build output
+/target/
+/dist/
+
+# Release artefacts and temporary files
+*.pdb
+*.tmp
+*.log
+
+# Local program data
+NinjaSight-data/
+portable.txt
+
+# Editor and OS files
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+~$*
+
+# Task notes
+TASK*.md
