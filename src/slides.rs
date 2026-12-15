@@ -4,7 +4,7 @@
 use crate::app::*;
 use crate::i18n::tr;
 use crate::icons;
-use crate::imaging::{self, EncodeSettings, Filter, OutFormat, ResizeSpec, SizeMode};
+use crate::imaging::{self, EncodeSettings, Filter, OutFormat};
 use crossbeam_channel::Receiver;
 use eframe::egui::{self, Align2, Color32, CornerRadius, Id, Order, Pos2, Rect, Stroke, StrokeKind, TextureHandle, pos2, vec2};
 use image::RgbaImage;
@@ -28,6 +28,9 @@ pub struct Slide {
     pub view_size: Option<egui::Vec2>,
     /// Screen cell assigned by open_many; the window is fitted into it once the size is known.
     pub cell: Option<Rect>,
+    /// Normalised centre of the visible part in "Fill (crop)", and its zoom (1..=8).
+    pub crop_center: Pos2,
+    pub crop_zoom: f32,
     rx: Option<Receiver<Result<(egui::ColorImage, [u32; 2]), String>>>,
 }
 
@@ -95,6 +98,17 @@ pub fn main_on_screen(app: &App) -> Option<MainOnScreen> {
     Some(MainOnScreen { screen: vis, uv, size: [d.display.width(), d.display.height()] })
 }
 
+/// Visible part of an image (`uv` in 0..1) when it fills a box and is cropped.
+pub fn fill_crop_uv(a_img: f32, a_box: f32, zoom: f32, center: Pos2) -> Rect {
+    let (mut w, mut h) = if a_img > a_box { (a_box / a_img, 1.0) } else { (1.0, a_img / a_box) };
+    let z = zoom.clamp(1.0, 8.0);
+    w /= z;
+    h /= z;
+    let min_x = (center.x - w / 2.0).clamp(0.0, 1.0 - w);
+    let min_y = (center.y - h / 2.0).clamp(0.0, 1.0 - h);
+    Rect::from_min_size(pos2(min_x, min_y), vec2(w, h))
+}
+
 /// Crops `img` to the normalised rectangle `uv`.
 fn crop_uv(img: &RgbaImage, uv: Rect) -> RgbaImage {
     let (w, h) = (img.width() as f32, img.height() as f32);
@@ -149,6 +163,8 @@ impl Slides {
             pos: None,
             view_size: None,
             cell: None,
+            crop_center: pos2(0.5, 0.5),
+            crop_zoom: 1.0,
             rx: Some(rx),
         });
     }
@@ -472,6 +488,7 @@ fn collage_window(app: &mut App, ctx: &egui::Context) {
                 let pointer = ui.ctx().pointer_interact_pos();
                 let mut hover_target: Option<usize> = None;
                 let mut drop: Option<(usize, usize)> = None;
+                let fill = o.layout == Layout::Grid && o.fill_cells;
                 for (n, (b, &li)) in boxes.iter().zip(idxs.iter()).enumerate() {
                     let br = Rect::from_min_size(r.min + b.min.to_vec2() * k, b.size() * k);
                     let s = &sl.list[li];
@@ -479,15 +496,8 @@ fn collage_window(app: &mut App, ctx: &egui::Context) {
                     if let Some(t) = &s.tex {
                         let a_img = s.size[0] as f32 / s.size[1].max(1) as f32;
                         let a_box = br.width() / br.height().max(1.0);
-                        if o.layout == Layout::Grid && o.fill_cells {
-                            // Crop the picture to the cell (centred), as the collage does.
-                            let uv = if a_img > a_box {
-                                let u = a_box / a_img;
-                                Rect::from_min_max(pos2((1.0 - u) / 2.0, 0.0), pos2((1.0 + u) / 2.0, 1.0))
-                            } else {
-                                let v = a_img / a_box;
-                                Rect::from_min_max(pos2(0.0, (1.0 - v) / 2.0), pos2(1.0, (1.0 + v) / 2.0))
-                            };
+                        if fill {
+                            let uv = fill_crop_uv(a_img, a_box, s.crop_zoom, s.crop_center);
                             p.image(t.id(), br, uv, Color32::WHITE);
                         } else {
                             let fit = if a_img > a_box { vec2(br.width(), br.width() / a_img) } else { vec2(br.height() * a_img, br.height()) };
@@ -501,8 +511,51 @@ fn collage_window(app: &mut App, ctx: &egui::Context) {
                     p.rect_filled(badge, CornerRadius::same(4), Color32::from_black_alpha(170));
                     p.text(badge.center(), Align2::CENTER_CENTER, format!("{}", n + 1 + with_main as usize), egui::FontId::proportional(11.0), Color32::WHITE);
                     if !arranged {
-                        let resp = ui.interact(br, ui.scope_id().with(("collage-cell", s.id)), egui::Sense::drag());
-                        if resp.drag_started() {
+                        let cell_id = s.id;
+                        let resp = ui.interact(br, ui.scope_id().with(("collage-cell", cell_id)), if fill { egui::Sense::click_and_drag() } else { egui::Sense::drag() });
+                        let ctrl = ui.input(|i| i.modifiers.ctrl);
+                        if fill {
+                            if resp.hovered() {
+                                let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                                if scroll != 0.0 {
+                                    ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
+                                    let q = ui.ctx().pointer_hover_pos().unwrap_or(br.center());
+                                    let s = &mut sl.list[li];
+                                    let a_img = s.size[0] as f32 / s.size[1].max(1) as f32;
+                                    let a_box = br.width() / br.height().max(1.0);
+                                    let old_uv = fill_crop_uv(a_img, a_box, s.crop_zoom, s.crop_center);
+                                    let tx = ((q.x - br.min.x) / br.width().max(1.0)).clamp(0.0, 1.0);
+                                    let ty = ((q.y - br.min.y) / br.height().max(1.0)).clamp(0.0, 1.0);
+                                    let anchor = pos2(old_uv.min.x + tx * old_uv.width(), old_uv.min.y + ty * old_uv.height());
+                                    let new_zoom = (s.crop_zoom * 1.1f32.powf(scroll / 40.0)).clamp(1.0, 8.0);
+                                    let new_size = old_uv.size() * (s.crop_zoom / new_zoom);
+                                    let center = pos2(anchor.x - tx * new_size.x + new_size.x / 2.0, anchor.y - ty * new_size.y + new_size.y / 2.0);
+                                    s.crop_zoom = new_zoom;
+                                    s.crop_center = fill_crop_uv(a_img, a_box, new_zoom, center).center();
+                                }
+                            }
+                            if resp.double_clicked() {
+                                let s = &mut sl.list[li];
+                                s.crop_center = pos2(0.5, 0.5);
+                                s.crop_zoom = 1.0;
+                            }
+                            if resp.drag_started() && ctrl {
+                                sl.drag_from = Some(li);
+                            }
+                            if resp.dragged_by(egui::PointerButton::Primary) && !ctrl && sl.drag_from.is_none() {
+                                let d = resp.drag_delta();
+                                if d != egui::Vec2::ZERO {
+                                    let s = &mut sl.list[li];
+                                    let a_img = s.size[0] as f32 / s.size[1].max(1) as f32;
+                                    let a_box = br.width() / br.height().max(1.0);
+                                    let old_uv = fill_crop_uv(a_img, a_box, s.crop_zoom, s.crop_center);
+                                    let delta = vec2(-d.x / br.width().max(1.0) * old_uv.width(), -d.y / br.height().max(1.0) * old_uv.height());
+                                    let center = pos2(s.crop_center.x + delta.x, s.crop_center.y + delta.y);
+                                    s.crop_center = fill_crop_uv(a_img, a_box, s.crop_zoom, center).center();
+                                }
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                            }
+                        } else if resp.drag_started() {
                             sl.drag_from = Some(li);
                         }
                         if resp.hovered() && sl.drag_from.is_none() {
@@ -539,7 +592,9 @@ fn collage_window(app: &mut App, ctx: &egui::Context) {
                 if let Some((a, b)) = drop {
                     sl.list.swap(a, b);
                 }
-                if !arranged {
+                if fill {
+                    ui.label(egui::RichText::new("Drag to recenter · Wheel to zoom · Double-click to reset · Ctrl+drag to swap").size(11.5).weak());
+                } else if !arranged {
                     ui.label(egui::RichText::new("Drag a picture onto another to swap them, or use ▲ ▼").size(11.5).weak());
                 } else {
                     ui.label(egui::RichText::new("Order and position follow the slide windows on screen").size(11.5).weak());
@@ -593,18 +648,18 @@ fn collage_window(app: &mut App, ctx: &egui::Context) {
 /// picture in the centre) and saves it to `out`.
 fn make_collage(app: &mut App, ctx: &egui::Context, out: PathBuf) {
     let o = &app.slides.collage;
-    let mut picked: Vec<(PathBuf, f32, Option<Rect>)> = app
+    let mut picked: Vec<(PathBuf, f32, Option<Rect>, Pos2, f32)> = app
         .slides
         .list
         .iter()
         .filter(|s| s.in_collage && s.size[0] > 0)
-        .map(|s| (s.path.clone(), s.size[1] as f32 / s.size[0] as f32, s.screen_rect))
+        .map(|s| (s.path.clone(), s.size[1] as f32 / s.size[0] as f32, s.screen_rect, s.crop_center, s.crop_zoom))
         .collect();
     // The centre picture (with its annotations), behind every slide window.
     let main = if o.layout == Layout::Arranged && !app.slides.exclude_main { main_on_screen(app) } else { None };
     let main_data = main.and_then(|m| app.doc.as_ref().map(|d| (d.display.clone(), d.annotations.clone(), m)));
     if let Some((_, _, m)) = &main_data {
-        picked.insert(0, (PathBuf::new(), m.screen.height() / m.screen.width().max(1.0), Some(m.screen)));
+        picked.insert(0, (PathBuf::new(), m.screen.height() / m.screen.width().max(1.0), Some(m.screen), pos2(0.5, 0.5), 1.0));
     }
     let opts = *o;
     let open_after = app.s.collage.open_after;
@@ -612,7 +667,7 @@ fn make_collage(app: &mut App, ctx: &egui::Context, out: PathBuf) {
     {
         app.spawn_task(ctx, "Creating collage…", move || {
             let mut imgs = Vec::new();
-            for (i, (p, _, _)) in picked.iter().enumerate() {
+            for (i, (p, _, _, _, _)) in picked.iter().enumerate() {
                 if i == 0 {
                     if let Some((display, anns, m)) = &main_data {
                         let full = if anns.iter().any(|a| a.visible) {
@@ -629,8 +684,9 @@ fn make_collage(app: &mut App, ctx: &egui::Context, out: PathBuf) {
                     Err(e) => return TaskResult::Failed(format!("{}: {e}", p.display())),
                 }
             }
-            let items: Vec<(f32, Option<Rect>)> = picked.iter().map(|(_, a, r)| (*a, *r)).collect();
-            let img = compose(&imgs, &items, &opts);
+            let items: Vec<(f32, Option<Rect>)> = picked.iter().map(|(_, a, r, _, _)| (*a, *r)).collect();
+            let crops: Vec<(Pos2, f32)> = picked.iter().map(|(_, _, _, c, z)| (*c, *z)).collect();
+            let img = compose(&imgs, &items, &crops, &opts);
             let enc = EncodeSettings {
                 format: if opts.png { OutFormat::Png } else { OutFormat::Jpeg },
                 jpeg_quality: opts.quality,
@@ -742,8 +798,8 @@ fn layout_boxes(items: &[(f32, Option<Rect>)], o: &CollageOpts, width: f32) -> V
     }
 }
 
-/// Builds the collage picture.
-pub fn compose(imgs: &[RgbaImage], items: &[(f32, Option<Rect>)], o: &CollageOpts) -> RgbaImage {
+/// Builds the collage picture. `crops` holds each picture's (centre, zoom) for Fill mode.
+pub fn compose(imgs: &[RgbaImage], items: &[(f32, Option<Rect>)], crops: &[(Pos2, f32)], o: &CollageOpts) -> RgbaImage {
     let w = o.width.max(16) as f32;
     let boxes = layout_boxes(items, o, w);
     let g = o.gap as f32;
@@ -751,12 +807,18 @@ pub fn compose(imgs: &[RgbaImage], items: &[(f32, Option<Rect>)], o: &CollageOpt
     let (cw, ch) = (w.round() as u32, (h.round() as u32).clamp(16, 40000));
     let bg = o.background;
     let mut canvas = RgbaImage::from_pixel(cw, ch, image::Rgba([bg[0], bg[1], bg[2], 255]));
-    for (img, b) in imgs.iter().zip(boxes.iter()) {
+    for (i, (img, b)) in imgs.iter().zip(boxes.iter()).enumerate() {
         let (bw, bh) = ((b.width().round() as u32).max(1), (b.height().round() as u32).max(1));
         let (tile, x, y) = if o.layout == Layout::Grid && o.fill_cells {
-            let spec = ResizeSpec { mode: SizeMode::Fill, width: bw, height: bh, no_enlarge: false, match_orientation: false, ..Default::default() };
-            let plan = spec.plan(img.width(), img.height());
-            (imaging::resize_rgba(img, bw, bh, plan.crop, Filter::Lanczos), b.min.x, b.min.y)
+            let (center, zoom) = crops.get(i).copied().unwrap_or((pos2(0.5, 0.5), 1.0));
+            let (sw, sh) = (img.width() as f32, img.height() as f32);
+            let uv = fill_crop_uv(sw / sh.max(1.0), bw as f32 / bh as f32, zoom, center);
+            let x0 = (uv.min.x * sw).round().clamp(0.0, sw - 1.0);
+            let y0 = (uv.min.y * sh).round().clamp(0.0, sh - 1.0);
+            let x1 = (uv.max.x * sw).round().clamp(x0 + 1.0, sw);
+            let y1 = (uv.max.y * sh).round().clamp(y0 + 1.0, sh);
+            let crop = Some(((x0) as f64, (y0) as f64, (x1 - x0) as f64, (y1 - y0) as f64));
+            (imaging::resize_rgba(img, bw, bh, crop, Filter::Lanczos), b.min.x, b.min.y)
         } else {
             let k = (bw as f32 / img.width() as f32).min(bh as f32 / img.height() as f32);
             let (tw, th) = (((img.width() as f32 * k).round() as u32).max(1), ((img.height() as f32 * k).round() as u32).max(1));

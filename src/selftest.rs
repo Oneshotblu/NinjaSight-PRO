@@ -320,18 +320,49 @@ pub fn run(dir: &Path) -> i32 {
     t.check("PDF export", pdf_ok, format!("{:?}", r.err()));
     // Collage from several pictures in every layout.
     {
-        use crate::slides::{CollageOpts, Layout, compose};
+        use crate::slides::{CollageOpts, Layout, compose, fill_crop_uv};
+        use eframe::egui::pos2;
         let imgs = vec![img.clone(), portrait.clone(), flat.clone()];
         let items: Vec<(f32, Option<eframe::egui::Rect>)> = imgs.iter().map(|i| (i.height() as f32 / i.width() as f32, None)).collect();
+        let crops = vec![(pos2(0.5, 0.5), 1.0); imgs.len()];
         for (layout, name) in [(Layout::Grid, "grid"), (Layout::Row, "row"), (Layout::Column, "column"), (Layout::Arranged, "arranged")] {
             let o = CollageOpts { layout, width: 1200, ..Default::default() };
-            let c = compose(&imgs, &items, &o);
+            let c = compose(&imgs, &items, &crops, &o);
             let ok = c.width() == 1200 && c.height() > 100;
             if name == "grid" {
                 let _ = c.save(dir.join("collage_grid.png"));
             }
             t.check(&format!("collage {name}"), ok, format!("{}x{}", c.width(), c.height()));
         }
+        let r = fill_crop_uv(2.0, 1.0, 1.0, pos2(0.5, 0.5));
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        t.check(
+            "fill crop default matches centered crop",
+            near(r.min.x, 0.25) && near(r.max.x, 0.75) && near(r.min.y, 0.0) && near(r.max.y, 1.0),
+            format!("{r:?}"),
+        );
+        let r2 = fill_crop_uv(2.0, 1.0, 2.0, pos2(0.5, 0.5));
+        t.check(
+            "fill crop zoom 2 halves the rect",
+            near(r2.width(), r.width() / 2.0) && near(r2.height(), r.height() / 2.0),
+            format!("{r2:?}"),
+        );
+        let r3 = fill_crop_uv(2.0, 1.0, 2.0, pos2(0.0, 0.0));
+        t.check(
+            "fill crop clamps center to image",
+            near(r3.min.x, 0.0) && near(r3.min.y, 0.0) && r3.min.x >= 0.0 && r3.min.y >= 0.0 && r3.max.x <= 1.0 && r3.max.y <= 1.0,
+            format!("{r3:?}"),
+        );
+        let o = CollageOpts { layout: Layout::Grid, width: 1200, ..Default::default() };
+        let centered = compose(&imgs, &items, &crops, &o);
+        let mut shifted = crops.clone();
+        shifted[0] = (pos2(0.0, 0.5), 1.0);
+        let moved = compose(&imgs, &items, &shifted, &o);
+        t.check(
+            "fill crop center changes exported collage",
+            moved.dimensions() == centered.dimensions() && moved.as_raw() != centered.as_raw(),
+            format!("{:?}", moved.dimensions()),
+        );
     }
     // Photo corrections (Edit mode).
     {
