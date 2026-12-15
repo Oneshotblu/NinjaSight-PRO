@@ -2,6 +2,9 @@
 
 Version history of NinjaSight Pro, newest first; the setup and the update window read the "### New in X.Y.Z" sections below.
 
+### New in 1.3.0
+- **Collage, Fill (crop): place each picture inside its cell.** Drag a picture to recenter it, turn the mouse wheel to zoom in or out around the pointer, double-click to reset it; Ctrl+drag swaps two cells. The saved collage uses exactly the crop shown in the preview.
+
 ### New in 1.2.2
 - **Image browser for every file choice:** opening pictures and projects, adding files and folders (batch, export, slides, duplicates, watermark picture), choosing folders (settings, output) and *Save as* (projects, copies, exports, screenshots, collages) all use the program's own image browser instead of the Windows dialog, with a file-name bar, *New folder…* and confirmation before replacing a file. The start screen has *Image browser*, *Open project*, *Batch resize* and *Find duplicates*, each with its keyboard shortcut written under it.
 - **Clone properties** (Edit, property bar): click an object to copy its look (colours, line, fill, font, border, shadow, opacity…), then click another object to give it to it; hold Ctrl to give it to several objects; Esc stops.
