@@ -2,6 +2,13 @@
 
 Version history of NinjaSight Pro, newest first; the setup and the update window read the "### New in X.Y.Z" sections below.
 
+### New in 1.3.1
+- **Thumbnails for projects in Explorer:** .pvp projects show their picture with a small PVP patch in Windows Explorer.
+- **Install for all users or only for you:** the setup asks "Install for": *All users* puts the program in Program Files (Windows asks for administrator permission, and if you refuse you can install only for you instead), *Only me* needs no permission. Moving to all users removes the copy that was installed only for you (settings are kept), and uninstalling a copy for all users asks for permission by itself.
+- **Edit selection and angles:** hold Ctrl to select several objects (Ctrl+click or Ctrl+rubber band, also in the Objects list) and Shift for 15° steps (rotation handle, end of a line or arrow, Angle field); square / circle, axis lock and keep proportions stay on Shift.
+- **Exports and saves go to the configured screenshot folder:** a capture edited from the screenshot overlay no longer proposes the program's data folder for Export, Save a copy, Save as or Overwrite the original.
+- **Collages follow the screenshot folder:** unless another folder is chosen in Settings › Collage, new collages are saved where screenshots go (the old default folder is migrated).
+- **Thumbnail cache limit:** Settings › General sets the maximum size of the thumbnail cache (default 500 MB, 50–20000 MB); the oldest cached thumbnails are deleted first when it is exceeded.
 ### New in 1.3.0
 - **Collage, Fill (crop): place each picture inside its cell.** Drag a picture to recenter it, turn the mouse wheel to zoom in or out around the pointer, double-click to reset it; Ctrl+drag swaps two cells. The saved collage uses exactly the crop shown in the preview.
 

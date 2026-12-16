@@ -609,3 +609,102 @@ pub fn message_dialog() -> rfd::MessageDialog {
 pub fn monitor_at(mons: &[Monitor], x: i32, y: i32) -> Option<usize> {
     mons.iter().position(|m| m.contains(x, y))
 }
+
+/// Rectangle in screen pixels (same meaning as a Win32 RECT: right/bottom exclusive).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IRect {
+    pub l: i32,
+    pub t: i32,
+    pub r: i32,
+    pub b: i32,
+}
+
+/// What to do about the main window's placement (see `plan_window_fix`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WinFix {
+    /// Placement is right.
+    Ok,
+    /// The client area is not where the work area is: put the WINDOW at this rectangle.
+    Place(IRect),
+    /// The client area is right but the interface disagrees with it: same rectangle, re-applied.
+    Resync(IRect),
+}
+
+/// Decides whether a maximized window really covers the monitor's work area, from
+/// rectangles only: `window` (GetWindowRect), `client` (client area in SCREEN
+/// coordinates), `work` (rcWork) and the interface's own idea of the client area
+/// (`egui_inner`, in pixels). A window that is not maximized is never corrected.
+pub fn plan_window_fix(window: IRect, client: IRect, work: IRect, egui_inner: Option<IRect>, maximized: bool) -> WinFix {
+    if !maximized {
+        return WinFix::Ok;
+    }
+    let off = |a: IRect, b: IRect| (a.l - b.l).abs().max((a.t - b.t).abs()).max((a.r - b.r).abs()).max((a.b - b.b).abs());
+    // The window rectangle that leaves the client area exactly on the work area
+    // (keeps whatever non-client border the window has).
+    let target = IRect { l: work.l - (client.l - window.l), t: work.t - (client.t - window.t), r: work.r + (window.r - client.r), b: work.b + (window.b - client.b) };
+    if off(client, work) > 1 {
+        WinFix::Place(target)
+    } else if egui_inner.map(|e| off(e, client) > 2).unwrap_or(false) {
+        WinFix::Resync(target)
+    } else {
+        WinFix::Ok
+    }
+}
+
+/// What Windows says about a window: its rectangle, its client area in screen
+/// coordinates, the monitor it is on, its DPI and its style bits.
+#[cfg(windows)]
+pub struct WinGeom {
+    pub window: IRect,
+    pub client: IRect,
+    pub monitor: IRect,
+    pub work: IRect,
+    pub dpi: u32,
+    pub style: u32,
+}
+
+#[cfg(windows)]
+pub fn window_geom(hwnd: isize) -> Option<WinGeom> {
+    use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowLongPtrW, GetWindowRect, GWL_STYLE};
+    let h = hwnd as HWND;
+    let zero = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    let (mut w, mut c, mut o) = (zero, zero, POINT { x: 0, y: 0 });
+    let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe {
+        if GetWindowRect(h, &mut w) == 0 || GetClientRect(h, &mut c) == 0 || ClientToScreen(h, &mut o) == 0 {
+            return None;
+        }
+        if GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut mi) == 0 {
+            return None;
+        }
+        let r = |r: RECT| IRect { l: r.left, t: r.top, r: r.right, b: r.bottom };
+        Some(WinGeom {
+            window: r(w),
+            client: IRect { l: o.x, t: o.y, r: o.x + c.right - c.left, b: o.y + c.bottom - c.top },
+            monitor: r(mi.rcMonitor),
+            work: r(mi.rcWork),
+            dpi: GetDpiForWindow(h),
+            style: GetWindowLongPtrW(h, GWL_STYLE) as u32,
+        })
+    }
+}
+
+/// Puts the window at `r` (no activation, no z-order change) and makes Windows
+/// recompute its frame. With `strip_caption` a leftover caption is removed first
+/// (winit keeps WS_CAPTION on undecorated windows and hides it in WM_NCCALCSIZE).
+#[cfg(windows)]
+pub fn place_window(hwnd: isize, r: IRect, strip_caption: bool) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_STYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, WS_CAPTION};
+    let h = hwnd as HWND;
+    unsafe {
+        let st = GetWindowLongPtrW(h, GWL_STYLE);
+        if strip_caption && st & WS_CAPTION as isize != 0 {
+            SetWindowLongPtrW(h, GWL_STYLE, st & !(WS_CAPTION as isize));
+        }
+        SetWindowPos(h, std::ptr::null_mut(), r.l, r.t, r.r - r.l, r.b - r.t, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED) != 0
+    }
+}

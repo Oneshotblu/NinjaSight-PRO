@@ -1,6 +1,7 @@
-//! Windows Explorer integration (per-user, no administrator rights needed):
-//! "Open with" registration, context-menu commands, .pvp file association,
-//! default-apps capabilities, and a per-user installer / uninstaller.
+//! Windows Explorer integration: "Open with" registration, context-menu commands,
+//! .pvp file association, default-apps capabilities, and the installer / uninstaller
+//! for one user (no administrator rights) or for all users (Program Files, HKLM,
+//! administrator permission).
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -94,11 +95,69 @@ pub const PROGID_PROJECT: &str = "NinjaSightPro.Project";
 const APP_KEY: &str = "Software\\NinjaSightPro";
 const UNINSTALL_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\NinjaSightPro";
 
+/// Explorer thumbnail provider for .pvp projects (the `thumbs` crate), written next to the installed program.
+pub const THUMBS_DLL: &str = "NinjaSightThumbs.dll";
+pub const THUMBS_CLSID: &str = "{7B3E9C52-4F1A-4D8B-9E26-5C0A1F3D8B71}";
+/// The shell-extension handler that Explorer asks for thumbnails (IThumbnailProvider).
+const THUMBS_HANDLER: &str = "{e357fccd-a995-4576-b01f-234630154e96}";
+/// The DLL built into this program by build.rs; empty when `thumbs\target\release` had none (feature off).
+#[cfg(thumbs_dll)]
+pub const THUMBS_BYTES: &[u8] = include_bytes!(env!("THUMBS_DLL_PATH"));
+#[cfg(not(thumbs_dll))]
+pub const THUMBS_BYTES: &[u8] = &[];
+
+/// Registry values that register the thumbnail provider, as (root, key, value name ("" = default), value):
+/// the COM class, then the thumbnail handler on `.pvp` and on its ProgID.
+pub fn thumbs_registry(all_users: bool, dll: &Path) -> Vec<(Hive, String, String, String)> {
+    let h = hive_for(all_users);
+    let class = format!("Software\\Classes\\CLSID\\{THUMBS_CLSID}");
+    let handler = |k: &str| (h, format!("Software\\Classes\\{k}\\ShellEx\\{THUMBS_HANDLER}"), String::new(), THUMBS_CLSID.to_string());
+    vec![
+        (h, class.clone(), String::new(), "NinjaSight Pro PVP Thumbnail Provider".into()),
+        (h, format!("{class}\\InprocServer32"), String::new(), dll.display().to_string()),
+        (h, format!("{class}\\InprocServer32"), "ThreadingModel".into(), "Apartment".into()),
+        handler(".pvp"),
+        handler(PROGID_PROJECT),
+    ]
+}
+
+/// Puts `bytes` in `dir` as the thumbnail provider. A copy that Explorer has loaded cannot be
+/// overwritten or deleted but can be renamed, so an older one is moved to `.old-<n>` first;
+/// those leftovers are deleted whenever they are no longer in use. Failing is harmless
+/// (thumbnails are optional), so nothing is reported.
+pub fn write_thumbs_dll(dir: &Path, bytes: &[u8]) {
+    let dll = dir.join(THUMBS_DLL);
+    if dll.exists() && std::fs::read(&dll).map(|b| b != bytes).unwrap_or(true) {
+        if let Some(old) = (1..).map(|n| dir.join(format!("{THUMBS_DLL}.old-{n}"))).find(|p| !p.exists()) {
+            let _ = std::fs::rename(&dll, old);
+        }
+    }
+    if !dll.exists() {
+        let _ = std::fs::write(&dll, bytes);
+    }
+    remove_old_thumbs(dir);
+}
+
+/// Deletes the `.old-<n>` thumbnail providers left by earlier updates (the ones still loaded stay).
+pub fn remove_old_thumbs(dir: &Path) {
+    let prefix = format!("{THUMBS_DLL}.old-");
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.file_name().to_string_lossy().starts_with(&prefix) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 pub fn exe_path() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ninjasight-pro.exe"))
 }
 
 static ALL_USERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    /// Scope fixed for this thread only (see `with_scope`).
+    static SCOPE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
 
 /// Switches between the per-user scope (HKCU, %LOCALAPPDATA%) and the
 /// all-users scope (HKLM, Program Files; needs administrator rights).
@@ -107,15 +166,101 @@ pub fn set_all_users(on: bool) {
 }
 
 pub fn all_users() -> bool {
-    ALL_USERS.load(std::sync::atomic::Ordering::SeqCst)
+    SCOPE_OVERRIDE.with(|s| s.get()).unwrap_or_else(|| ALL_USERS.load(std::sync::atomic::Ordering::SeqCst))
 }
 
+/// Runs `f` with the scope fixed for this thread only, so looking at or removing
+/// the other copy never changes what the window (another thread) sees.
+pub fn with_scope<T>(all: bool, f: impl FnOnce() -> T) -> T {
+    let prev = SCOPE_OVERRIDE.with(|s| s.replace(Some(all)));
+    let r = f();
+    SCOPE_OVERRIDE.with(|s| s.set(prev));
+    r
+}
+
+/// The two places the program can be installed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hive {
+    CurrentUser,
+    LocalMachine,
+}
+
+/// Registry root of each choice: "All users" writes under HKLM, "Only me" under HKCU.
+pub fn hive_for(all_users: bool) -> Hive {
+    if all_users { Hive::LocalMachine } else { Hive::CurrentUser }
+}
+
+/// Install folder of each choice, given the user's local data folder and Program Files.
+pub fn dir_for_scope(all_users: bool, local_data: &Path, program_files: &Path) -> PathBuf {
+    if all_users { program_files.join("NinjaSight Pro") } else { local_data.join("Programs").join("NinjaSight Pro") }
+}
+
+/// The wizard's first choice: where NinjaSight Pro is installed now (all users wins when
+/// both exist), else all users when this account can ask for administrator permission.
+pub fn default_all_users(can_elevate: bool, installed_user: bool, installed_machine: bool) -> bool {
+    if installed_machine {
+        true
+    } else if installed_user {
+        false
+    } else {
+        can_elevate
+    }
+}
+
+/// The old per-user copy is removed only after an all-users install that succeeded.
+pub fn should_remove_user_copy(installed_all_users: bool, succeeded: bool, user_copy_exists: bool) -> bool {
+    installed_all_users && succeeded && user_copy_exists
+}
+
+/// True when `p` is inside folder `dir` (Windows rules: any case, either slash).
+pub fn path_under(p: &Path, dir: &Path) -> bool {
+    let n = |x: &Path| x.to_string_lossy().replace('/', "\\").trim_start_matches("\\\\?\\").trim_end_matches('\\').to_lowercase();
+    let (p, d) = (n(p), n(dir));
+    p.len() > d.len() && p.starts_with(&d) && p.as_bytes()[d.len()] == b'\\'
+}
+
+/// The command stored as the uninstall string (Apps & features runs it).
+pub fn uninstall_command(exe: &Path) -> String {
+    format!("\"{}\" --uninstall", exe.display())
+}
+
+/// Shown when the Windows administrator prompt was refused or could not be shown.
+pub const ELEVATION_DENIED: &str = "Windows did not give administrator permission (the prompt was refused or could not be shown), so nothing was installed for all users.";
+
 pub fn user_install_dir() -> PathBuf {
-    dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("Programs").join("NinjaSight Pro")
+    dir_for_scope(false, &dirs::data_local_dir().unwrap_or_else(std::env::temp_dir), Path::new(""))
+}
+
+/// The Program Files folder as Windows names it on this PC (in any language).
+pub fn program_files_dir() -> PathBuf {
+    #[cfg(windows)]
+    unsafe {
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath};
+        #[link(name = "ole32")]
+        unsafe extern "system" {
+            fn CoTaskMemFree(pv: *const core::ffi::c_void);
+        }
+        let mut p: *mut u16 = std::ptr::null_mut();
+        let hr = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, 0, std::ptr::null_mut(), &mut p);
+        let found = if hr >= 0 && !p.is_null() {
+            let len = (0..).take_while(|&i| *p.add(i) != 0).count();
+            Some(PathBuf::from(std::ffi::OsString::from_wide(std::slice::from_raw_parts(p, len))))
+        } else {
+            None
+        };
+        if !p.is_null() {
+            CoTaskMemFree(p as *const core::ffi::c_void);
+        }
+        if let Some(d) = found {
+            return d;
+        }
+    }
+    PathBuf::from(std::env::var_os("ProgramW6432").or_else(|| std::env::var_os("ProgramFiles")).unwrap_or_else(|| "C:\\Program Files".into()))
 }
 
 pub fn machine_install_dir() -> PathBuf {
-    PathBuf::from(std::env::var_os("ProgramW6432").or_else(|| std::env::var_os("ProgramFiles")).unwrap_or_else(|| "C:\\Program Files".into())).join("NinjaSight Pro")
+    dir_for_scope(true, Path::new(""), &program_files_dir())
 }
 
 pub fn install_dir() -> PathBuf {
@@ -126,31 +271,71 @@ pub fn machine_installed() -> bool {
     machine_install_dir().join("NinjaSightPro.exe").exists()
 }
 
-/// Installs for all users: runs this program again with administrator rights
-/// (Windows shows its confirmation prompt).
-/// Result slot of a background all-users installation.
-pub type InstallJob = std::sync::Arc<std::sync::Mutex<Option<Result<PathBuf, String>>>>;
+/// True when the running program is the copy installed for all users.
+pub fn is_machine_copy(exe: &Path) -> bool {
+    path_under(exe, &machine_install_dir())
+}
 
-/// Installs for all users in the background: waits for the elevated copy to
-/// finish, then puts the desktop shortcut on the desktop of the person who
-/// installs (an elevated process may not see that desktop).
-pub fn install_all_users_elevated(o: &InstallOptions, ctx: Option<eframe::egui::Context>) -> InstallJob {
-    let args = format!("--install-all-users {}{}", if o.start_menu { "--start-menu " } else { "" }, integration_args(&o.integration));
+/// True when the copy installed for the current user is there.
+pub fn user_copy_exists() -> bool {
+    user_install_dir().join("NinjaSightPro.exe").exists()
+}
+
+/// True when this account is an administrator (already elevated, or able to confirm the
+/// Windows prompt with a click); a standard account can only type another account's password.
+pub fn can_elevate() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn OpenProcessToken(process: *mut core::ffi::c_void, access: u32, token: *mut *mut core::ffi::c_void) -> i32;
+            fn GetTokenInformation(token: *mut core::ffi::c_void, class: i32, info: *mut core::ffi::c_void, len: u32, ret: *mut u32) -> i32;
+        }
+        if windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 {
+            return true;
+        }
+        let mut tok: *mut core::ffi::c_void = std::ptr::null_mut();
+        // TOKEN_QUERY = 8; class 18 = TokenElevationType; 3 = limited (an administrator with the prompt on).
+        if OpenProcessToken(windows_sys::Win32::System::Threading::GetCurrentProcess(), 8, &mut tok) == 0 {
+            return false;
+        }
+        let (mut kind, mut n) = (0i32, 0u32);
+        let ok = GetTokenInformation(tok, 18, &mut kind as *mut i32 as *mut core::ffi::c_void, 4, &mut n);
+        windows_sys::Win32::Foundation::CloseHandle(tok);
+        ok != 0 && kind == 3
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// Result slot of a background all-users installation: the installed program and
+/// whether the old per-user copy was removed.
+pub type InstallJob = std::sync::Arc<std::sync::Mutex<Option<Result<(PathBuf, bool), String>>>>;
+
+/// Installs for all users in the background: runs this program again with administrator
+/// rights (`--install-all-users`, Windows shows its prompt), waits for it, and reads its exit
+/// code. With `move_user_copy`, this (not elevated) process then removes the copy that was
+/// installed for the current user, only when the install succeeded.
+pub fn install_all_users_elevated(o: &InstallOptions, ctx: Option<eframe::egui::Context>, move_user_copy: bool) -> InstallJob {
+    let args = format!(
+        "--install-all-users {}{}{}",
+        if o.start_menu { "--start-menu " } else { "" },
+        if o.desktop { "--desktop " } else { "" },
+        integration_args(&o.integration)
+    );
     let job: InstallJob = Default::default();
     let slot = job.clone();
-    let desktop = o.desktop;
     std::thread::spawn(move || {
         let r = match crate::winsys::run_elevated_wait(&exe_path(), args.trim()) {
             Ok(0) => {
-                let exe = machine_install_dir().join("NinjaSightPro.exe");
-                if desktop {
-                    user_desktop_shortcut(&exe).map(|_| exe)
-                } else {
-                    Ok(exe)
+                let remove = move_user_copy && should_remove_user_copy(true, true, user_copy_exists());
+                if remove {
+                    remove_user_copy();
                 }
+                Ok((machine_install_dir().join("NinjaSightPro.exe"), remove))
             }
             Ok(code) => Err(format!("The installation for all users stopped with error code {code}.")),
-            Err(e) => Err(e),
+            Err(_) => Err(ELEVATION_DENIED.to_string()),
         };
         *slot.lock().unwrap() = Some(r);
         if let Some(c) = ctx {
@@ -198,13 +383,13 @@ pub fn find_install(machine: bool) -> Option<ExistingInstall> {
         if !exe.exists() {
             return None;
         }
-        let was = all_users();
-        set_all_users(machine);
-        let options = current_options().unwrap_or_default();
-        let start_menu = start_menu_dir().join("NinjaSight Pro.lnk").exists();
-        let desktop = desktop_dir().map(|d| d.join("NinjaSight Pro.lnk").exists()).unwrap_or(false)
-            || dirs::desktop_dir().map(|d| d.join("NinjaSight Pro.lnk").exists()).unwrap_or(false);
-        set_all_users(was);
+        let (options, start_menu, desktop) = with_scope(machine, || {
+            (
+                current_options().unwrap_or_default(),
+                start_menu_dir().join("NinjaSight Pro.lnk").exists(),
+                desktop_dir().map(|d| d.join("NinjaSight Pro.lnk").exists()).unwrap_or(false) || dirs::desktop_dir().map(|d| d.join("NinjaSight Pro.lnk").exists()).unwrap_or(false),
+            )
+        });
         Some(ExistingInstall { all_users: machine, version, exe, options, start_menu, desktop })
     }
     #[cfg(not(windows))]
@@ -231,6 +416,7 @@ pub fn cleanup_after_update() {
         if old.exists() {
             let _ = std::fs::remove_file(old);
         }
+        remove_old_thumbs(dir);
     }
 }
 
@@ -254,12 +440,36 @@ mod imp {
     use winreg::enums::*;
 
     fn hkcu() -> RegKey {
-        RegKey::predef(if all_users() { HKEY_LOCAL_MACHINE } else { HKEY_CURRENT_USER })
+        RegKey::predef(match hive_for(all_users()) {
+            Hive::LocalMachine => HKEY_LOCAL_MACHINE,
+            Hive::CurrentUser => HKEY_CURRENT_USER,
+        })
     }
 
     fn set(path: &str, name: &str, value: &str) -> Result<(), String> {
-        let (k, _) = hkcu().create_subkey(path).map_err(|e| format!("Registry error ({path}): {e}"))?;
+        set_in(hive_for(all_users()), path, name, value)
+    }
+
+    fn set_in(h: Hive, path: &str, name: &str, value: &str) -> Result<(), String> {
+        let root = RegKey::predef(match h {
+            Hive::LocalMachine => HKEY_LOCAL_MACHINE,
+            Hive::CurrentUser => HKEY_CURRENT_USER,
+        });
+        let (k, _) = root.create_subkey(path).map_err(|e| format!("Registry error ({path}): {e}"))?;
         k.set_value(name, &value).map_err(|e| format!("Registry error ({path}): {e}"))
+    }
+
+    /// Removes the thumbnail provider: its COM class, and its handler on `.pvp` and on the
+    /// ProgID only where it is ours (another program may own the `.pvp` one).
+    fn thumbs_unregister() {
+        del(&format!("Software\\Classes\\CLSID\\{THUMBS_CLSID}"));
+        for k in [".pvp", PROGID_PROJECT] {
+            let path = format!("Software\\Classes\\{k}\\ShellEx\\{THUMBS_HANDLER}");
+            let ours = hkcu().open_subkey(&path).and_then(|s| s.get_value::<String, _>("")).map(|v| v.eq_ignore_ascii_case(THUMBS_CLSID)).unwrap_or(false);
+            if ours {
+                del(&path);
+            }
+        }
     }
 
     fn del(path: &str) {
@@ -287,7 +497,8 @@ mod imp {
         }
     }
 
-    pub fn register(exe: &Path, o: &IntegrationOptions) -> Result<(), String> {
+    /// `thumbs`: also register the thumbnail provider when the DLL is next to `exe` (never for a portable copy).
+    pub fn register(exe: &Path, o: &IntegrationOptions, thumbs: bool) -> Result<(), String> {
         let exe_s = exe.display().to_string();
         let open_cmd = format!("\"{exe_s}\" \"%1\"");
         let resize_cmd = format!("\"{exe_s}\" --resize \"%1\"");
@@ -381,7 +592,13 @@ mod imp {
             set(&format!("{classes}\\{PROGID_PROJECT}"), "", "NinjaSight Project")?;
             set(&format!("{classes}\\{PROGID_PROJECT}\\DefaultIcon"), "", &icon)?;
             set(&format!("{classes}\\{PROGID_PROJECT}\\shell\\open\\command"), "", &open_cmd)?;
+            if let Some(dll) = exe.parent().map(|d| d.join(THUMBS_DLL)).filter(|p| thumbs && p.is_file()) {
+                for (h, key, name, value) in thumbs_registry(all_users(), &dll) {
+                    set_in(h, &key, &name, &value)?;
+                }
+            }
         } else {
+            thumbs_unregister();
             del(&format!("{classes}\\{PROGID_PROJECT}"));
             if let Ok(k) = hkcu().open_subkey(format!("{classes}\\.pvp")) {
                 let v: String = k.get_value("").unwrap_or_default();
@@ -397,6 +614,7 @@ mod imp {
 
     pub fn unregister() {
         let classes = "Software\\Classes";
+        thumbs_unregister();
         for ext in crate::imaging::IMAGE_EXTS {
             del_value(&format!("{classes}\\.{ext}\\OpenWithProgids"), PROGID_IMAGE);
             del(&format!("{classes}\\SystemFileAssociations\\.{ext}\\shell\\NinjaSightPro.Open"));
@@ -439,7 +657,7 @@ mod imp {
         set(UNINSTALL_KEY, "Publisher", "NinjaSight Pro")?;
         set(UNINSTALL_KEY, "DisplayIcon", &format!("\"{exe_s}\",0"))?;
         set(UNINSTALL_KEY, "InstallLocation", &install_dir().display().to_string())?;
-        set(UNINSTALL_KEY, "UninstallString", &format!("\"{exe_s}\" {}", if all_users() { "--uninstall-all-users" } else { "--uninstall" }))?;
+        set(UNINSTALL_KEY, "UninstallString", &uninstall_command(exe))?;
         set(UNINSTALL_KEY, "InstallDate", &chrono::Local::now().format("%Y%m%d").to_string())?;
         let (k, _) = hkcu().create_subkey(UNINSTALL_KEY).map_err(|e| e.to_string())?;
         let size_kb = std::fs::metadata(exe).map(|m| (m.len() / 1024) as u32).unwrap_or(0);
@@ -458,7 +676,7 @@ mod imp {
 mod imp {
     use super::*;
     pub fn notify() {}
-    pub fn register(_exe: &Path, _o: &IntegrationOptions) -> Result<(), String> {
+    pub fn register(_exe: &Path, _o: &IntegrationOptions, _thumbs: bool) -> Result<(), String> {
         Err("Explorer integration is only available on Windows.".into())
     }
     pub fn unregister() {}
@@ -477,7 +695,7 @@ mod imp {
 pub use imp::{current_options, is_registered, unregister};
 
 pub fn register(o: &IntegrationOptions) -> Result<(), String> {
-    imp::register(&exe_path(), o)
+    imp::register(&exe_path(), o, !crate::settings::is_portable())
 }
 
 fn start_menu_dir() -> PathBuf {
@@ -531,6 +749,60 @@ pub struct InstallOptions {
     pub desktop: bool,
 }
 
+const DOC_FILES: [&str; 4] = ["README.md", "SHORTCUTS.md", "CHANGELOG.md", "LICENSE"];
+
+/// Runs a command line in a hidden `cmd.exe` (used to delete what this program cannot delete
+/// while it runs). The whole line goes in one pair of quotes, so paths in quotes inside it
+/// (with spaces) reach cmd intact.
+pub fn run_later(cmdline: &str) {
+    let mut cmd = std::process::Command::new("cmd.exe");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.raw_arg(format!("/C \"{cmdline}\"")).creation_flags(0x0800_0000);
+    }
+    #[cfg(not(windows))]
+    cmd.args(["/C", cmdline]);
+    let _ = cmd.spawn();
+}
+
+/// Command line that removes a folder two seconds from now, and again ten seconds later if
+/// the program that started it was still running (the message box kept it alive).
+pub fn delayed_remove_cmd(dir: &Path) -> String {
+    let d = dir.display();
+    format!("ping -n 3 127.0.0.1 >nul & rmdir /S /Q \"{d}\" & if exist \"{d}\" (ping -n 10 127.0.0.1 >nul & rmdir /S /Q \"{d}\")")
+}
+
+/// Removes the program files of a copy but never the user's data: only the files
+/// the installer puts there, then the folder if it is empty. A program still running
+/// from it is removed after it exits.
+fn remove_program_files(dir: &Path) {
+    for f in ["NinjaSightPro.exe", "NinjaSightPro.exe.new", "NinjaSightPro.exe.old", THUMBS_DLL].into_iter().chain(DOC_FILES) {
+        let _ = std::fs::remove_file(dir.join(f));
+    }
+    remove_old_thumbs(dir);
+    let exe = dir.join("NinjaSightPro.exe");
+    let dll = dir.join(THUMBS_DLL);
+    if std::fs::remove_dir(dir).is_err() && (exe.exists() || dll.exists()) {
+        run_later(&format!("ping -n 4 127.0.0.1 >nul & del /F /Q \"{}\" \"{}\" & rmdir \"{}\"", exe.display(), dll.display(), dir.display()));
+    }
+}
+
+/// Removes the copy installed for the current user (program files, uninstall entry, Explorer
+/// registrations and menus, Start menu and desktop shortcuts) after the copy for all users
+/// took over. Settings and data in the user profile are not touched.
+pub fn remove_user_copy() {
+    with_scope(false, || {
+        imp::unregister();
+        imp::remove_uninstall_entry();
+        let _ = std::fs::remove_file(start_menu_dir().join("NinjaSight Pro.lnk"));
+        if let Some(d) = dirs::desktop_dir() {
+            let _ = std::fs::remove_file(d.join("NinjaSight Pro.lnk"));
+        }
+        remove_program_files(&user_install_dir());
+    });
+}
+
 /// Installation into %LOCALAPPDATA%\Programs\NinjaSight Pro (current user) or
 /// Program Files\NinjaSight Pro (all users, see set_all_users).
 pub fn install(o: &InstallOptions) -> Result<PathBuf, String> {
@@ -539,7 +811,7 @@ pub fn install(o: &InstallOptions) -> Result<PathBuf, String> {
     crate::shotd::stop();
     std::fs::create_dir_all(&dir).map_err(|e| {
         if e.kind() == std::io::ErrorKind::PermissionDenied {
-            format!("Cannot create {}: administrator rights are needed. Choose “For all users” to be asked for them, or install for the current user only.", dir.display())
+            format!("Cannot create {}: administrator permission is needed. Choose “All users” to be asked for it, or “Only me”.", dir.display())
         } else {
             format!("Cannot create {}: {e}", dir.display())
         }
@@ -558,14 +830,17 @@ pub fn install(o: &InstallOptions) -> Result<PathBuf, String> {
     }
     // Documentation travels with the program when available.
     if let Some(sd) = src.parent() {
-        for f in ["README.md", "SHORTCUTS.md", "CHANGELOG.md", "LICENSE"] {
+        for f in DOC_FILES {
             let p = sd.join(f);
             if p.exists() {
                 let _ = std::fs::copy(&p, dir.join(f));
             }
         }
     }
-    imp::register(&target, &o.integration)?;
+    if !THUMBS_BYTES.is_empty() {
+        write_thumbs_dll(&dir, THUMBS_BYTES);
+    }
+    imp::register(&target, &o.integration, true)?;
     imp::write_uninstall_entry(&target)?;
     if o.start_menu {
         create_shortcut(&start_menu_dir().join("NinjaSight Pro.lnk"), &target)?;
@@ -596,14 +871,7 @@ pub fn uninstall() -> Result<(), String> {
     let dir = install_dir();
     if dir.exists() {
         // The running program cannot delete itself: remove the folder shortly after exit.
-        let mut cmd = std::process::Command::new("cmd.exe");
-        cmd.args(["/C", &format!("ping -n 3 127.0.0.1 >nul & rmdir /S /Q \"{}\"", dir.display())]);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        let _ = cmd.spawn();
+        run_later(&delayed_remove_cmd(&dir));
     }
     imp::notify();
     Ok(())

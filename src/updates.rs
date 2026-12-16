@@ -362,7 +362,8 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
             }
             Download::Done(p) => {
                 ui.label(format!("Downloaded: {}", p.display()));
-                ui.label(egui::RichText::new("Install now starts the installer and closes NinjaSight Pro (unsaved work: you are asked first); in the installer choose Update now.").size(12.0).color(pal.text_dim));
+                let admin = if crate::explorer::is_machine_copy(&crate::explorer::exe_path()) { " This copy is installed for all users, so Windows asks for administrator permission to update it." } else { "" };
+                ui.label(egui::RichText::new(format!("Install now starts the installer and closes NinjaSight Pro (unsaved work: you are asked first); in the installer choose Update now.{admin}")).size(12.0).color(pal.text_dim));
                 ui.horizontal(|ui| {
                     let b = egui::Button::new(egui::RichText::new("Install now").strong().color(Color32::WHITE)).fill(Color32::from_rgb(214, 48, 49)).min_size(vec2(150.0, 32.0));
                     if ui.add(b).clicked() {

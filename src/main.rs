@@ -244,24 +244,24 @@ fn main() {
                 }
             }
             "--shot-helper" => std::process::exit(shotd::run()),
-            "--uninstall-all-users" => {
-                if !winsys::is_elevated() {
-                    let _ = winsys::run_elevated(&explorer::exe_path(), "--uninstall-all-users");
-                    std::process::exit(0);
+            "--uninstall" | "--uninstall-all-users" => {
+                // The copy in Program Files (all users) is removed with administrator permission:
+                // this program starts itself again elevated; the per-user copy needs none.
+                let exe = explorer::exe_path();
+                if a == "--uninstall-all-users" || explorer::is_machine_copy(&exe) {
+                    if !winsys::is_elevated() {
+                        if winsys::run_elevated(&exe, &a).is_err() {
+                            message_box("Administrator permission was not given, so NinjaSight Pro for all users was not removed.");
+                        }
+                        std::process::exit(0);
+                    }
+                    explorer::set_all_users(true);
                 }
-                explorer::set_all_users(true);
                 let r = explorer::uninstall();
-                message_box(match r {
-                    Ok(()) => "NinjaSight Pro has been removed for all users. Your pictures and projects were not touched.",
-                    Err(_) => "NinjaSight Pro could not be removed completely.",
-                });
-                std::process::exit(0);
-            }
-            "--uninstall" => {
-                let r = explorer::uninstall();
-                message_box(match r {
-                    Ok(()) => "NinjaSight Pro has been removed from this computer. Your pictures and projects were not touched.",
-                    Err(_) => "NinjaSight Pro could not be removed completely.",
+                message_box(match (r, explorer::all_users()) {
+                    (Ok(()), true) => "NinjaSight Pro has been removed for all users. Your pictures and projects were not touched.",
+                    (Ok(()), false) => "NinjaSight Pro has been removed from this computer. Your pictures and projects were not touched.",
+                    (Err(_), _) => "NinjaSight Pro could not be removed completely.",
                 });
                 std::process::exit(0);
             }

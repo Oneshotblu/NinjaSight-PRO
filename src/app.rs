@@ -518,6 +518,8 @@ impl App {
     /// Builds the application on an egui context (also used by the UI self-test).
     pub fn with_ctx(ctx: egui::Context, opts: StartOptions) -> App {
         let s = Settings::load();
+        crate::services::set_thumb_limit_mb(s.thumb_cache_mb);
+        crate::services::prune_thumbs_bg();
         crate::i18n::set_language(&s.language);
         crate::icons::install_ui_fonts(&ctx);
         crate::icons::apply_theme(&ctx, s.theme == settings::Theme::Dark, s.ui_scale);

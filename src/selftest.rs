@@ -595,6 +595,99 @@ pub fn run(dir: &Path) -> i32 {
         io.pvp = false;
         let flags: Vec<String> = crate::explorer::integration_args(&io).split_whitespace().map(String::from).collect();
         t.check("all-users installer keeps the integration choices", crate::explorer::integration_from_args(&flags) == io, crate::explorer::integration_args(&io));
+
+        // Install for all users / only me (pure helpers: nothing is installed or elevated here).
+        {
+            use crate::explorer::*;
+            use std::path::Path;
+            let (local, pf) = (Path::new(r"C:\Users\x\AppData\Local"), Path::new(r"D:\Programmi"));
+            t.check("install folder: all users goes to Program Files", dir_for_scope(true, local, pf) == pf.join("NinjaSight Pro"), format!("{}", dir_for_scope(true, local, pf).display()));
+            t.check("install folder: only me stays in the user's programs folder", dir_for_scope(false, local, pf) == local.join("Programs").join("NinjaSight Pro"), format!("{}", dir_for_scope(false, local, pf).display()));
+            let pf_real = program_files_dir();
+            t.check("Program Files comes from Windows, not a fixed path", pf_real.is_absolute() && machine_install_dir() == pf_real.join("NinjaSight Pro"), format!("{}", machine_install_dir().display()));
+            t.check("registry root: all users HKLM, only me HKCU", hive_for(true) == Hive::LocalMachine && hive_for(false) == Hive::CurrentUser, String::new());
+            let all = |c, u, m| default_all_users(c, u, m);
+            t.check(
+                "default scope: all users when this account can elevate, else only me",
+                all(true, false, false) && !all(false, false, false),
+                format!("can elevate now: {}", can_elevate()),
+            );
+            t.check(
+                "default scope follows the existing install (all users wins when both exist)",
+                all(false, false, true) && all(true, false, true) && !all(true, true, false) && !all(false, true, false) && all(false, true, true),
+                String::new(),
+            );
+            t.check(
+                "old per-user copy is removed only after a successful all-users install",
+                should_remove_user_copy(true, true, true)
+                    && !should_remove_user_copy(true, false, true)
+                    && !should_remove_user_copy(false, true, true)
+                    && !should_remove_user_copy(true, true, false),
+                String::new(),
+            );
+            let exe = pf.join("NinjaSight Pro").join("NinjaSightPro.exe");
+            t.check(
+                "path_under tells the Program Files copy from other folders",
+                path_under(&exe, &pf.join("NinjaSight Pro")) && path_under(Path::new("d:/programmi/ninjasight pro/NinjaSightPro.exe"), &pf.join("NinjaSight Pro")) && !path_under(Path::new(r"D:\Programmi\NinjaSight Pro2\a.exe"), &pf.join("NinjaSight Pro")) && !path_under(&pf.join("NinjaSight Pro"), &pf.join("NinjaSight Pro")),
+                String::new(),
+            );
+            t.check("uninstall entry runs --uninstall (it relaunches itself elevated when needed)", uninstall_command(&exe) == format!("\"{}\" --uninstall", exe.display()), uninstall_command(&exe));
+            // Thumbnail provider: registry values per scope (pure; nothing is registered here).
+            let (dll, class) = (pf.join("NinjaSight Pro").join(THUMBS_DLL), format!("Software\\Classes\\CLSID\\{THUMBS_CLSID}"));
+            let handler = |k: &str| format!("Software\\Classes\\{k}\\ShellEx\\{{e357fccd-a995-4576-b01f-234630154e96}}");
+            for all in [false, true] {
+                let (r, h) = (thumbs_registry(all, &dll), hive_for(all));
+                let has = |k: &str, n: &str, v: &str| r.iter().any(|e| e.0 == h && e.1 == k && e.2 == n && e.3 == v);
+                t.check(
+                    if all { "thumbnail registration: all users (HKLM)" } else { "thumbnail registration: only me (HKCU)" },
+                    r.len() == 5
+                        && has(&class, "", "NinjaSight Pro PVP Thumbnail Provider")
+                        && has(&format!("{class}\\InprocServer32"), "", &dll.display().to_string())
+                        && has(&format!("{class}\\InprocServer32"), "ThreadingModel", "Apartment")
+                        && has(&handler(".pvp"), "", THUMBS_CLSID)
+                        && has(&handler(PROGID_PROJECT), "", THUMBS_CLSID),
+                    format!("{r:?}"),
+                );
+            }
+            t.check(
+                "embedded thumbnail provider is a DLL (or not built in)",
+                THUMBS_BYTES.is_empty() || (THUMBS_BYTES.starts_with(b"MZ") && THUMBS_BYTES.len() > 4096),
+                if THUMBS_BYTES.is_empty() { "not embedded".to_string() } else { format!("{} bytes", THUMBS_BYTES.len()) },
+            );
+            // The delayed delete works with a space in the path (scratch folder inside the test folder).
+            let scratch = dir.join("later test").join("NinjaSight Pro copy");
+            let _ = std::fs::create_dir_all(&scratch);
+            let _ = std::fs::write(scratch.join("x.txt"), b"x");
+            run_later(&delayed_remove_cmd(&scratch));
+            let t0 = std::time::Instant::now();
+            while scratch.exists() && t0.elapsed().as_secs() < 8 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            t.check("delayed folder removal reaches a path with spaces", !scratch.exists(), format!("{:.1} s", t0.elapsed().as_secs_f32()));
+            let _ = std::fs::remove_dir_all(dir.join("later test"));
+        }
+        // An update must get past a thumbnail provider that Explorer has loaded (the DLL is loaded
+        // here from a scratch folder to hold it, as Explorer does). Skipped when no DLL is embedded.
+        #[cfg(windows)]
+        if !crate::explorer::THUMBS_BYTES.is_empty() {
+            use crate::explorer::*;
+            use std::os::windows::ffi::OsStrExt;
+            let d = dir.join("thumbs test");
+            let _ = std::fs::remove_dir_all(&d);
+            let _ = std::fs::create_dir_all(&d);
+            write_thumbs_dll(&d, THUMBS_BYTES);
+            let first = std::fs::read(d.join(THUMBS_DLL)).map(|b| b == THUMBS_BYTES).unwrap_or(false);
+            let wide: Vec<u16> = d.join(THUMBS_DLL).as_os_str().encode_wide().chain(Some(0)).collect();
+            let lib = unsafe { windows_sys::Win32::System::LibraryLoader::LoadLibraryW(wide.as_ptr()) };
+            let newer: Vec<u8> = THUMBS_BYTES.iter().copied().chain([0]).collect();
+            write_thumbs_dll(&d, &newer);
+            let moved = std::fs::read(d.join(THUMBS_DLL)).map(|b| b == newer).unwrap_or(false) && d.join(format!("{THUMBS_DLL}.old-1")).exists();
+            unsafe { windows_sys::Win32::Foundation::FreeLibrary(lib) };
+            remove_old_thumbs(&d);
+            let cleaned = !d.join(format!("{THUMBS_DLL}.old-1")).exists();
+            t.check("thumbnail provider update goes around a loaded copy", !lib.is_null() && first && moved && cleaned, format!("loaded {} first {first} moved {moved} cleaned {cleaned}", !lib.is_null()));
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 
     // Direct screenshot: real resolution and ratio snapping.
@@ -807,19 +900,42 @@ pub fn run(dir: &Path) -> i32 {
             let back: Option<Annotation> = serde_json::from_str(&json).ok();
             t.check("the curve is saved in projects", back.map(|b| b.curve == a.curve).unwrap_or(false), String::new());
 
-            // Ctrl: lines turn in 15° steps around their other end.
+            // Shift: lines turn in 15° steps around their other end.
             let mut l = Annotation::new(2, Shape::Line { a: P::new(0.0, 0.0), b: P::new(100.0, 37.0) }, Style::default());
-            crate::annot::snap_angle_ctrl(&mut l, Handle::End);
+            crate::annot::snap_angle_step(&mut l, Handle::End);
             let ang = match &l.shape {
                 Shape::Line { a, b } => (b.y - a.y).atan2(b.x - a.x).to_degrees(),
                 _ => 0.0,
             };
-            t.check("Ctrl turns lines in 15° steps", (ang / 15.0 - (ang / 15.0).round()).abs() < 1e-3, format!("{ang:.2}°"));
+            t.check("Shift turns lines in 15° steps", (ang / 15.0 - (ang / 15.0).round()).abs() < 1e-3, format!("{ang:.2}°"));
         }
 
         // Collage file names follow the pattern from the settings.
         let cs = crate::settings::CollageSettings { pattern: "Board {count} {layout}".into(), ..Default::default() };
         t.check("collage name pattern", cs.file_name(1, 3, "grid", "jpg") == "Board 3 grid.jpg", cs.file_name(1, 3, "grid", "jpg"));
+
+        // Thumbnail cache limit: oldest files are deleted first.
+        {
+            use std::time::{Duration, SystemTime};
+            let pd = dir.join("thumbs-prune");
+            let _ = std::fs::create_dir_all(&pd);
+            let base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+            for i in 0..5u64 {
+                let p = pd.join(format!("t{i}.jpg"));
+                let _ = std::fs::write(&p, vec![i as u8; 1000]);
+                if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&p) {
+                    let _ = f.set_modified(base + Duration::from_secs(i * 60));
+                }
+            }
+            crate::services::prune_thumbs(&pd, 3000);
+            let left: Vec<String> = std::fs::read_dir(&pd)
+                .map(|rd| rd.flatten().filter_map(|e| e.file_name().into_string().ok()).collect())
+                .unwrap_or_default();
+            let total: u64 = std::fs::read_dir(&pd).map(|rd| rd.flatten().filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0);
+            let oldest_gone = ["t0.jpg", "t1.jpg", "t2.jpg"].iter().all(|n| !left.iter().any(|l| l == n));
+            let newest_kept = ["t3.jpg", "t4.jpg"].iter().all(|n| left.iter().any(|l| l == n));
+            t.check("thumbnail cache limit deletes oldest first", left.len() == 2 && oldest_gone && newest_kept && total <= 2700, format!("left {left:?}, {total} bytes"));
+        }
 
         // Patch: a dark blemish is replaced from a clean area with matching colour.
         let mut img = image::RgbaImage::from_fn(200, 100, |x, _| image::Rgba([(100 + x / 4) as u8, 120, 140, 255]));
@@ -1126,6 +1242,26 @@ pub fn run(dir: &Path) -> i32 {
         // System fonts are listed.
         let fams = crate::fonts::families();
         t.check("system fonts listed", fams.len() >= crate::fonts::system_fonts().len().min(5), format!("{} families", fams.len()));
+    }
+
+    // Window placement: a maximized window whose client area is not on the work area is moved there.
+    {
+        use crate::winsys::{plan_window_fix, IRect, WinFix};
+        let r = |l, t, r, b| IRect { l, t, r, b };
+        let work = r(0, 0, 1920, 1040);
+        let ok = plan_window_fix(r(-8, -8, 1928, 1048), work, work, Some(work), true);
+        t.check("window placement: client on the work area needs no fix", ok == WinFix::Ok, format!("{ok:?}"));
+        let low = r(0, 18, 1920, 1040);
+        let fix = plan_window_fix(low, low, work, Some(low), true);
+        t.check("window placement: client 18 px below the work area top is moved to the work area", fix == WinFix::Place(work), format!("{fix:?}"));
+        let framed = plan_window_fix(r(-8, -8, 1928, 1048), r(0, 18, 1920, 1040), work, None, true);
+        t.check("window placement: a window border is kept when correcting", framed == WinFix::Place(r(-8, -26, 1928, 1048)), format!("{framed:?}"));
+        let skew = plan_window_fix(work, work, work, Some(r(0, 18, 1920, 1040)), true);
+        t.check("window placement: interface rectangle off by 18 px re-syncs", skew == WinFix::Resync(work), format!("{skew:?}"));
+        let near = plan_window_fix(work, r(1, 1, 1919, 1040), work, Some(r(0, 2, 1920, 1040)), true);
+        t.check("window placement: 1-2 px rounding is tolerated", near == WinFix::Ok, format!("{near:?}"));
+        let floating = plan_window_fix(low, low, work, Some(low), false);
+        t.check("window placement: a window that is not maximized is left alone", floating == WinFix::Ok, format!("{floating:?}"));
     }
 
     println!("\n{} passed, {} failed", t.pass, t.fail);

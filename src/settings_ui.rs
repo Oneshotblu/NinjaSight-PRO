@@ -41,6 +41,14 @@ pub struct IntegrationUi {
     done_at: Option<std::time::Instant>,
     /// "Keep open" was clicked: the window no longer closes by itself.
     stay_open: bool,
+    /// This account can ask Windows for administrator permission (see `explorer::can_elevate`).
+    can_elevate: bool,
+    /// The last installation was for all users: if it fails, offer "Install only for me instead".
+    offer_user: bool,
+    /// What the last Start was (the done page only talks about a leftover all-users copy after an install).
+    last_action: Option<SetupAction>,
+    /// The elevated removal of the all-users copy was started from the done page.
+    machine_removal: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -67,6 +75,7 @@ fn begin(g: &mut IntegrationUi, ctx: &egui::Context, action: SetupAction) {
 }
 
 fn run_action(g: &mut IntegrationUi, ctx: &egui::Context, action: SetupAction) {
+    g.last_action = Some(action);
     match action {
         SetupAction::Update => run_update(g, ctx),
         SetupAction::Install => run_install(g, ctx),
@@ -97,7 +106,8 @@ fn run_update(g: &mut IntegrationUi, ctx: &egui::Context) {
             g.desktop = m.desktop;
             g.message = if user.is_some() { "Updated for you. Confirm the Windows prompt to update the copy for all users too…".into() } else { "Confirm the Windows prompt to update…".into() };
             g.after_elevated = user_done;
-            g.waiting_elevated = Some(explorer::install_all_users_elevated(&opts_of(m), Some(ctx.clone())));
+            g.offer_user = false;
+            g.waiting_elevated = Some(explorer::install_all_users_elevated(&opts_of(m), Some(ctx.clone()), false));
         }
         _ => {
             if user_done.is_some() {
@@ -111,9 +121,11 @@ fn run_update(g: &mut IntegrationUi, ctx: &egui::Context) {
 fn run_install(g: &mut IntegrationUi, ctx: &egui::Context) {
     g.updating = matches!(g.existing, Some(Some(_)));
     let o = explorer::InstallOptions { integration: g.opts, start_menu: g.start_menu, desktop: g.desktop };
+    g.offer_user = g.all_users;
     if g.all_users {
         g.message = "Confirm the Windows prompt to install for all users…".into();
-        g.waiting_elevated = Some(explorer::install_all_users_elevated(&o, Some(ctx.clone())));
+        // The copy installed for the current user (if any) moves to Program Files.
+        g.waiting_elevated = Some(explorer::install_all_users_elevated(&o, Some(ctx.clone()), true));
     } else {
         explorer::set_all_users(false);
         match explorer::install(&o) {
@@ -129,8 +141,14 @@ impl IntegrationUi {
         let r = self.waiting_elevated.as_ref()?.lock().unwrap().take()?;
         self.waiting_elevated = None;
         match r {
-            Ok(p) => {
-                self.message = format!("Installed for all users in {}{}", p.parent().map(|d| d.display().to_string()).unwrap_or_default(), if self.desktop { " · shortcut added to your desktop" } else { "" });
+            Ok((p, moved)) => {
+                self.offer_user = false;
+                self.message = format!(
+                    "Installed for all users in {}{}{}",
+                    p.parent().map(|d| d.display().to_string()).unwrap_or_default(),
+                    if self.desktop { " · shortcut added to the desktop of all users" } else { "" },
+                    if moved { " · the copy that was installed only for you was removed (your settings were kept)" } else { "" }
+                );
                 Some(p)
             }
             Err(e) => {
@@ -143,7 +161,9 @@ impl IntegrationUi {
 
 impl IntegrationUi {
     pub fn new() -> Self {
-        Self { opts: explorer::current_options().unwrap_or_default(), start_menu: true, desktop: false, message: String::new(), done: None, all_users: false, waiting_elevated: None, shot_ready: true, shot_applied: false, existing: None, full_form: false, updating: false, after_elevated: None, closing: None, closing_clear: None, done_at: None, stay_open: false }
+        let can_elevate = explorer::can_elevate();
+        let all_users = explorer::default_all_users(can_elevate, explorer::user_copy_exists(), explorer::machine_installed());
+        Self { opts: explorer::current_options().unwrap_or_default(), start_menu: true, desktop: false, message: String::new(), done: None, all_users, can_elevate, offer_user: false, last_action: None, machine_removal: false, waiting_elevated: None, shot_ready: true, shot_applied: false, existing: None, full_form: false, updating: false, after_elevated: None, closing: None, closing_clear: None, done_at: None, stay_open: false }
     }
 }
 
@@ -159,18 +179,27 @@ pub const TAB_COLLAGE: usize = 7;
 
 fn collage_tab(app: &mut App, ui: &mut egui::Ui) {
     let mut pick_folder = false;
+    let shot_folder = app.s.shot.folder.clone().unwrap_or_else(crate::screenshot::default_folder);
+    let effective = app.s.collage_folder();
     let c = &mut app.s.collage;
     ui.label(egui::RichText::new("Where collages are saved and how they are named.").weak());
     ui.add_space(4.0);
     egui::Grid::new("collage-settings").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
         ui.label("Folder");
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(c.folder().display().to_string()).strong());
-            if ui.button("Change…").clicked() {
-                pick_folder = true;
-            }
-            if c.folder.is_some() && ui.small_button("Default").on_hover_text(settings::CollageSettings::default_folder().display().to_string()).clicked() {
-                c.folder = None;
+            if c.folder.is_some() {
+                ui.label(egui::RichText::new(effective.display().to_string()).strong());
+                if ui.button("Change…").clicked() {
+                    pick_folder = true;
+                }
+                if ui.small_button("Use screenshot folder").on_hover_text(format!("Same as screenshots ({})", shot_folder.display())).clicked() {
+                    c.folder = None;
+                }
+            } else {
+                ui.label(egui::RichText::new(format!("Same as screenshots ({})", effective.display())).strong());
+                if ui.button("Change…").clicked() {
+                    pick_folder = true;
+                }
             }
         });
         ui.end_row();
@@ -193,7 +222,7 @@ fn collage_tab(app: &mut App, ui: &mut egui::Ui) {
         ui.end_row();
     });
     if pick_folder {
-        let start = Some(app.s.collage.folder()).filter(|d| d.is_dir());
+        let start = Some(app.s.collage_folder()).filter(|d| d.is_dir());
         app.pick_folder("Folder for collages", start, |a, _, p| a.s.collage.folder = Some(p));
     }
 }
@@ -243,6 +272,9 @@ pub fn settings_window(app: &mut App, ctx: &egui::Context) {
             });
         });
     app.show_settings = open;
+    if !open {
+        ctx.data_mut(|d| d.remove_temp::<std::sync::Arc<std::sync::Mutex<Option<u64>>>>(egui::Id::unique("thumb-cache-size")));
+    }
 }
 
 fn viewer_tab(app: &mut App, ui: &mut egui::Ui) {
@@ -469,9 +501,41 @@ fn resizer_tab(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
+/// Current size of the thumbnail cache, computed on a background thread once
+/// when the page opens (never on every frame).
+fn thumb_cache_size_text(ctx: &egui::Context) -> String {
+    let id = egui::Id::unique("thumb-cache-size");
+    let slot = match ctx.data(|d| d.get_temp::<std::sync::Arc<std::sync::Mutex<Option<u64>>>>(id)) {
+        Some(s) => s,
+        None => {
+            let s = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let s2 = s.clone();
+            let c2 = ctx.clone();
+            std::thread::spawn(move || {
+                let n = crate::services::dir_size(&crate::services::thumb_cache_dir());
+                if let Ok(mut g) = s2.lock() {
+                    *g = Some(n);
+                }
+                c2.request_repaint();
+            });
+            ctx.data_mut(|d| d.insert_temp(id, s.clone()));
+            s
+        }
+    };
+    match slot.lock().ok().and_then(|g| *g) {
+        Some(n) => format!("Current folder size: {}", fmt_bytes(n)),
+        None => "Current folder size: …".to_string(),
+    }
+}
+
+fn fmt_bytes(n: u64) -> String {
+    crate::imaging::human_size(n)
+}
+
 fn general_tab(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let mut theme_changed = false;
     let mut lang_changed = false;
+    let mut thumb_pruned = false;
     let update_status = crate::updates::status_text(app);
     {
         let s = &mut app.s;
@@ -531,6 +595,17 @@ fn general_tab(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             ui.label("Small screens");
             ui.checkbox(&mut s.compact_auto, "Shrink the interface automatically on low resolutions (e.g. 1366 × 768)");
             ui.end_row();
+            ui.label("Thumbnail cache");
+            ui.horizontal(|ui| {
+                let r = ui.add(egui::DragValue::new(&mut s.thumb_cache_mb).range(50..=20000).suffix(" MB"));
+                if r.changed() && crate::services::set_thumb_limit_mb(s.thumb_cache_mb) {
+                    thumb_pruned = true;
+                }
+            });
+            ui.end_row();
+            ui.label("Cache size");
+            ui.label(egui::RichText::new(thumb_cache_size_text(ui.ctx())).weak());
+            ui.end_row();
             ui.label("Data folder");
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
@@ -552,6 +627,17 @@ fn general_tab(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         });
         ui.add_space(6.0);
         ui.label(egui::RichText::new("Privacy: NinjaSight Pro never connects to the internet. No accounts, uploads or telemetry.").weak());
+    }
+    if thumb_pruned {
+        // Lowered: prune in the background, then refresh the folder size label.
+        let ctx = ctx.clone();
+        let dir = crate::services::thumb_cache_dir();
+        let limit = app.s.thumb_cache_mb as u64 * 1024 * 1024;
+        std::thread::spawn(move || {
+            crate::services::prune_thumbs(&dir, limit);
+            ctx.data_mut(|d| d.remove_temp::<std::sync::Arc<std::sync::Mutex<Option<u64>>>>(egui::Id::unique("thumb-cache-size")));
+            ctx.request_repaint();
+        });
     }
     if theme_changed {
         icons::apply_theme(ctx, app.s.theme == Theme::Dark, app.s.ui_scale);
@@ -746,10 +832,10 @@ fn integration_tab(app: &mut App, ui: &mut egui::Ui) {
     ui.label(egui::RichText::new("To make NinjaSight Pro the default viewer for a picture type, choose it in Windows Settings › Default apps (Windows requires your confirmation).").size(12.0).color(pal.text_dim));
     ui.separator();
     ui.label(egui::RichText::new("Installation").font(icons::semibold(16.0)));
-    if explorer::running_installed() && explorer::exe_path().starts_with(explorer::machine_install_dir()) {
+    if explorer::running_installed() && explorer::is_machine_copy(&explorer::exe_path()) {
         ui.label("This copy is installed for all users of this PC.");
-        if ui.button("Uninstall for all users… (administrator)").clicked() {
-            g.message = match crate::winsys::run_elevated(&explorer::exe_path(), "--uninstall-all-users") {
+        if ui.button("Uninstall for all users… (administrator permission)").clicked() {
+            g.message = match crate::winsys::run_elevated(&explorer::exe_path(), "--uninstall") {
                 Ok(()) => "Confirm the Windows prompt to remove NinjaSight Pro.".into(),
                 Err(e) => e,
             };
@@ -764,15 +850,14 @@ fn integration_tab(app: &mut App, ui: &mut egui::Ui) {
         }
     } else {
         ui.label("Install this copy: it is copied to the programs folder and registered with Explorer.");
-        ui.radio_value(&mut g.all_users, false, "Only me (no administrator rights needed)");
-        ui.radio_value(&mut g.all_users, true, "All users of this PC (Windows asks for administrator rights)");
+        scope_choice(ui, g, pal.text_dim);
         ui.checkbox(&mut g.start_menu, "Start menu shortcut");
         ui.checkbox(&mut g.desktop, "Desktop shortcut");
         if ui.button(if installed { "Update installation" } else if g.all_users { "Install for all users" } else { "Install for this user" }).clicked() {
             let o = explorer::InstallOptions { integration: g.opts, start_menu: g.start_menu, desktop: g.desktop };
             if g.all_users {
                 g.message = "Confirm the Windows prompt; NinjaSight Pro is then installed in Program Files for every user.".into();
-                g.waiting_elevated = Some(explorer::install_all_users_elevated(&o, Some(ui.ctx().clone())));
+                g.waiting_elevated = Some(explorer::install_all_users_elevated(&o, Some(ui.ctx().clone()), true));
             } else {
                 explorer::set_all_users(false);
                 g.message = match explorer::install(&o) {
@@ -789,6 +874,27 @@ fn integration_tab(app: &mut App, ui: &mut egui::Ui) {
     if !g.message.is_empty() {
         ui.add_space(6.0);
         ui.label(egui::RichText::new(&g.message).color(pal.accent));
+    }
+}
+
+/// "Install for" choice (setup and Settings): all users or only me, each with its folder
+/// and a plain explanation of what it means.
+fn scope_choice(ui: &mut egui::Ui, g: &mut IntegrationUi, dim: Color32) {
+    let note = |ui: &mut egui::Ui, text: String| {
+        ui.horizontal_top(|ui| {
+            ui.add_space(24.0);
+            ui.add(egui::Label::new(egui::RichText::new(text).size(12.0).color(dim)).wrap());
+        });
+    };
+    // A copy that is already installed for all users keeps the choice, even from a standard account.
+    ui.add_enabled_ui(g.can_elevate || g.all_users, |ui| {
+        ui.radio_value(&mut g.all_users, true, "All users of this PC");
+    });
+    note(ui, format!("{}\nEvery Windows account on this PC gets the program. Installing and updating asks for administrator permission (Windows shows a prompt).", explorer::machine_install_dir().display()));
+    ui.radio_value(&mut g.all_users, false, "Only me");
+    note(ui, format!("{}\nJust this Windows account. It never asks for permission.", explorer::user_install_dir().display()));
+    if !g.can_elevate {
+        ui.label(egui::RichText::new("Administrator permission isn't available on this account, so NinjaSight Pro is installed for you only.").size(12.0).color(Color32::from_rgb(235, 170, 80)));
     }
 }
 
@@ -961,6 +1067,26 @@ fn installer_body(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             if !g.message.is_empty() {
                 ui.label(egui::RichText::new(&g.message).color(pal.text_dim));
             }
+            // Installed only for this user while a copy for all users exists: it stays until removed.
+            let machine_note = g.last_action == Some(SetupAction::Install) && !g.all_users && (explorer::machine_installed() || g.machine_removal);
+            if machine_note {
+                ui.add_space(6.0);
+                if g.machine_removal {
+                    let gone = !explorer::machine_installed();
+                    if !gone {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+                    }
+                    ui.label(egui::RichText::new(if gone { "The copy for all users was removed." } else { "Removing the copy for all users… (confirm the Windows prompt)" }).color(pal.text_dim));
+                } else {
+                    ui.label(egui::RichText::new("NinjaSight Pro is still installed for all users of this PC (in Program Files). Removing that copy needs administrator permission.").color(Color32::from_rgb(235, 170, 80)));
+                    if ui.button("Remove the copy for all users…").clicked() {
+                        match crate::winsys::run_elevated(&explorer::machine_install_dir().join("NinjaSightPro.exe"), "--uninstall") {
+                            Ok(()) => g.machine_removal = true,
+                            Err(e) => g.message = e,
+                        }
+                    }
+                }
+            }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if ui.add(egui::Button::new(egui::RichText::new("Launch NinjaSight Pro").strong()).fill(pal.accent)).clicked() {
@@ -972,7 +1098,7 @@ fn installer_body(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 }
             });
             // After an update the window closes itself five seconds after it is done.
-            if g.updating && app.screenshot.is_none() && !g.stay_open {
+            if g.updating && app.screenshot.is_none() && !g.stay_open && !machine_note {
                 let start = *g.done_at.get_or_insert_with(std::time::Instant::now);
                 let left = 5.0 - start.elapsed().as_secs_f32();
                 if left <= 0.0 {
@@ -1100,7 +1226,7 @@ fn installer_body(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 ui.label(egui::RichText::new(format!("Folder: {}", e.exe.parent().map(|d| d.display().to_string()).unwrap_or_default())).size(12.0).color(pal.text_dim));
             }
             if installs.iter().any(|i| i.all_users) {
-                ui.label(egui::RichText::new("The copy for all users needs administrator rights: Windows asks once.").size(12.0).color(pal.text_dim));
+                ui.label(egui::RichText::new("The copy for all users needs administrator permission: Windows asks once.").size(12.0).color(pal.text_dim));
             }
             ui.add_space(8.0);
             whats_new_box(ui, &e.version);
@@ -1143,10 +1269,7 @@ fn installer_body(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             ui.add_space(4.0);
         }
         ui.label(egui::RichText::new("Install for").strong());
-        ui.radio_value(&mut g.all_users, false, "Only me (no administrator rights needed)");
-        ui.radio_value(&mut g.all_users, true, "All users of this PC (Windows asks for administrator rights)");
-        let dir = if g.all_users { explorer::machine_install_dir() } else { explorer::user_install_dir() };
-        ui.label(egui::RichText::new(format!("Install folder: {}", dir.display())).color(pal.text_dim));
+        scope_choice(ui, g, pal.text_dim);
         ui.label(egui::RichText::new(format!("Your settings are kept in: {}", settings::data_dir().display())).size(12.0).color(pal.text_dim));
         ui.add_space(8.0);
         ui.label(egui::RichText::new("Windows Explorer integration").strong());
@@ -1187,6 +1310,14 @@ fn installer_body(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         });
         if !g.message.is_empty() {
             ui.label(egui::RichText::new(&g.message).color(Color32::from_rgb(235, 110, 90)));
+        }
+        // The administrator prompt was refused or the installation for all users failed.
+        if g.offer_user && g.waiting_elevated.is_none() && !g.message.is_empty() {
+            ui.add_space(4.0);
+            if ui.add(egui::Button::new(egui::RichText::new("Install only for me instead").strong()).min_size(vec2(210.0, 30.0))).on_hover_text("Installs in your own folder: no administrator permission needed").clicked() {
+                g.all_users = false;
+                begin(g, &ctx, SetupAction::Install);
+            }
         }
     }
 }

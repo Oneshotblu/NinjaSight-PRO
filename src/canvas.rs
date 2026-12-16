@@ -1181,7 +1181,7 @@ fn annotate_input(app: &mut App, resp: &egui::Response, ctx: &egui::Context) {
             match hit_topmost(app, p, tol) {
                 Some(id) => {
                     if !app.selection.contains(&id) {
-                        app.select_with_group(id, mods.shift);
+                        app.select_with_group(id, mods.ctrl || mods.command);
                     }
                     let sel = app.selection.clone();
                     if let Some(d) = app.doc.as_mut() {
@@ -1191,7 +1191,7 @@ fn annotate_input(app: &mut App, resp: &egui::Response, ctx: &egui::Context) {
                     }
                 }
                 None => {
-                    if !mods.shift {
+                    if !(mods.ctrl || mods.command) {
                         app.selection.clear();
                     }
                     app.drag = Some(Drag::Rubber { start: origin });
@@ -1279,9 +1279,9 @@ fn annotate_input(app: &mut App, resp: &egui::Response, ctx: &egui::Context) {
                             } else {
                                 drag_handle(a, &original, handle, cur, mods.shift);
                             }
-                            if mods.ctrl || mods.command {
-                                // Ctrl: rotation (and line direction) in 15° steps.
-                                snap_angle_ctrl(a, handle);
+                            if mods.shift {
+                                // Shift: rotation (and line direction) in 15° steps.
+                                snap_angle_step(a, handle);
                             }
                         }
                         d.dirty = true;
@@ -1400,9 +1400,9 @@ fn annotate_input(app: &mut App, resp: &egui::Response, ctx: &egui::Context) {
             let hit = hit_topmost(app, p, tol);
             match app.tool {
                 Tool::Select => match hit {
-                    Some(id) => app.select_with_group(id, mods.shift),
+                    Some(id) => app.select_with_group(id, mods.ctrl || mods.command),
                     None => {
-                        if !mods.shift {
+                        if !(mods.ctrl || mods.command) {
                             app.selection.clear();
                         }
                     }
@@ -1424,7 +1424,7 @@ fn annotate_input(app: &mut App, resp: &egui::Response, ctx: &egui::Context) {
                 Tool::Magnifier if hit.is_none() => create_at_click(app, p),
                 Tool::Shape if hit.is_none() && !app.s.shape_symbol.is_empty() => create_at_click(app, p),
                 _ => match hit {
-                    Some(id) => app.select_with_group(id, mods.shift),
+                    Some(id) => app.select_with_group(id, mods.ctrl || mods.command),
                     None => app.selection.clear(),
                 },
             }

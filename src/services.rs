@@ -9,6 +9,7 @@ use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use image::RgbaImage;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const TILE: u32 = 4096;
@@ -224,6 +225,62 @@ pub struct Thumbs {
 
 pub const THUMB_SIZE: u32 = 384;
 
+pub fn thumb_cache_dir() -> PathBuf {
+    crate::settings::cache_dir().join("thumbs")
+}
+
+/// Total size in bytes of the files directly inside `dir`.
+pub fn dir_size(dir: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    rd.flatten().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()
+}
+
+/// Deletes the oldest files in `dir` until the folder holds at most `limit_bytes`
+/// (stops at 90% of the limit). Errors on single files are ignored.
+pub fn prune_thumbs(dir: &Path, limit_bytes: u64) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            if !m.is_file() {
+                return None;
+            }
+            Some((m.modified().unwrap_or(std::time::UNIX_EPOCH), m.len(), e.path()))
+        })
+        .collect();
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    if total <= limit_bytes {
+        return;
+    }
+    let target = limit_bytes.saturating_mul(9) / 10;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, len, path) in files {
+        if total <= target {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
+static THUMB_LIMIT_MB: AtomicU64 = AtomicU64::new(500);
+static NEW_THUMBS: AtomicUsize = AtomicUsize::new(0);
+
+/// Updates the limit used by background pruning; true when it was lowered.
+pub fn set_thumb_limit_mb(mb: u32) -> bool {
+    let old = THUMB_LIMIT_MB.swap(mb as u64, Ordering::Relaxed);
+    (mb as u64) < old
+}
+
+/// Prunes the thumbnail cache on a background thread.
+pub fn prune_thumbs_bg() {
+    let dir = thumb_cache_dir();
+    let limit = THUMB_LIMIT_MB.load(Ordering::Relaxed).saturating_mul(1024 * 1024);
+    std::thread::spawn(move || prune_thumbs(&dir, limit));
+}
+
 /// Size and modification time of a file (to notice when it changes).
 pub fn file_stamp(p: &Path) -> (u64, Option<std::time::SystemTime>) {
     std::fs::metadata(p).map(|m| (m.len(), m.modified().ok())).unwrap_or((0, None))
@@ -253,7 +310,9 @@ fn thumb_for(path: &Path) -> Option<ColorImage> {
         let s = imaging::EncodeSettings { format: imaging::OutFormat::Jpeg, jpeg_quality: 85, keep_exif: false, keep_icc: false, ..Default::default() };
         if !img.as_raw().chunks_exact(4).any(|p| p[3] < 255) {
             if let Ok(b) = imaging::encode(&img, &s, &Default::default()) {
-                let _ = std::fs::write(&c, b);
+                if std::fs::write(&c, b).is_ok() && NEW_THUMBS.fetch_add(1, Ordering::Relaxed) % 50 == 49 {
+                    prune_thumbs_bg();
+                }
             }
         }
     }

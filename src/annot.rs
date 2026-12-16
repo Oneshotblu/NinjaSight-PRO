@@ -1319,9 +1319,9 @@ pub fn drag_curve(a: &mut Annotation, orig: &Annotation, h: Handle, p: P, corner
     }
 }
 
-/// Ctrl while rotating: the angle goes in 15° steps (rotation handle of boxes,
+/// Shift while rotating: the angle goes in 15° steps (rotation handle of boxes,
 /// shapes and strokes; the free end of a line or arrow turns around the other end).
-pub fn snap_angle_ctrl(a: &mut Annotation, h: Handle) {
+pub fn snap_angle_step(a: &mut Annotation, h: Handle) {
     let step = 15.0f32;
     match h {
         Handle::Rotate => {

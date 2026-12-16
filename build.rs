@@ -30,6 +30,14 @@ fn write_entry(res: &mut Vec<u8>, typ: u16, name: u16, data: &[u8], flags: u16, 
 fn main() {
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=build.rs");
+    // Explorer thumbnail provider (thumbs crate, built first by build-dist.ps1): embedded when present.
+    let dll = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default()).join("thumbs/target/release/ninjasight_thumbs.dll");
+    println!("cargo:rerun-if-changed={}", dll.display());
+    println!("cargo:rustc-check-cfg=cfg(thumbs_dll)");
+    if dll.is_file() {
+        println!("cargo:rustc-env=THUMBS_DLL_PATH={}", dll.display());
+        println!("cargo:rustc-cfg=thumbs_dll");
+    }
     let target = std::env::var("TARGET").unwrap_or_default();
     if !target.contains("windows-msvc") {
         return;

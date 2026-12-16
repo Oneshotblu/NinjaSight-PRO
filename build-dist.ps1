@@ -13,6 +13,10 @@ Set-Location $PSScriptRoot
 $version = (Select-String -Path 'Cargo.toml' -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 if (-not $version) { throw 'version not found in Cargo.toml' }
 
+# The Explorer thumbnail provider (thumbs\) is built first: build.rs embeds its DLL in the program.
+cargo build --release --manifest-path thumbs\Cargo.toml
+if ($LASTEXITCODE -ne 0) { throw 'thumbs build failed' }
+
 cargo build --release
 if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
 $exe = Join-Path $PSScriptRoot 'target\release\ninjasight-pro.exe'

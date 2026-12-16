@@ -253,14 +253,14 @@ fn shape_picker(ui: &mut egui::Ui, ctx: &egui::Context, poly_label: &str, symbol
     pick
 }
 
-/// Angle field (degrees). With Ctrl held, dragging it turns in 15° steps.
+/// Angle field (degrees). With Shift held, dragging it turns in 15° steps.
 fn angle_drag(ui: &mut egui::Ui, r: &mut f32) -> egui::Response {
-    let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
-    let resp = ui.add(egui::DragValue::new(r).range(-180.0..=180.0).speed(if ctrl { 1.0 } else { 0.5 }).suffix("°").max_decimals(0));
-    if ctrl && resp.changed() {
+    let snap = ui.input(|i| i.modifiers.shift);
+    let resp = ui.add(egui::DragValue::new(r).range(-180.0..=180.0).speed(if snap { 1.0 } else { 0.5 }).suffix("°").max_decimals(0));
+    if snap && resp.changed() {
         *r = (*r / 15.0).round() * 15.0;
     }
-    resp.on_hover_text("Ctrl + drag = 15° steps")
+    resp.on_hover_text("Shift + drag = 15° steps")
 }
 
 /// Small drawing of a vector shape (cached), for the picker.
@@ -504,7 +504,7 @@ fn property_bar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 crate::edit::tool_bar(app, ui, ctx);
             }
             "none" => {
-                small_label(ui, "Click an object to select it · drag to select several · Shift adds · Ctrl+drag moves");
+                small_label(ui, "Click an object to select it · drag to select several · Ctrl adds · Ctrl+drag moves");
             }
             "line" | "shape" | "highlighter" => {
                 if kind == "shape" {
@@ -900,7 +900,7 @@ fn property_bar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                         let cur = (-(e.y - s.y)).atan2(e.x - s.x).to_degrees();
                         let mut r = cur;
                         if angle_drag(ui, &mut r)
-                            .on_hover_text("Direction: 0° points right, 90° points up · Ctrl = 15° steps")
+                            .on_hover_text("Direction: 0° points right, 90° points up · Shift = 15° steps")
                             .changed()
                         {
                             shape_change = Some(Box::new(move |x: &mut Annotation| {
@@ -1308,7 +1308,7 @@ fn object_row(app: &App, ui: &mut egui::Ui, a: &Annotation, indent: f32, actions
             let sel = app.selection.contains(&id);
             let r = ui.selectable_label(sel, a.display_name());
             if r.clicked() {
-                let additive = ui.input(|i| i.modifiers.ctrl || i.modifiers.shift);
+                let additive = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
                 actions.push(Box::new(move |app: &mut App| {
                     if additive {
                         if app.selection.contains(&id) {

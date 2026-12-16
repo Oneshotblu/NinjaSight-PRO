@@ -480,7 +480,10 @@ fn save_resized_copy(app: &mut App, _ctx: &egui::Context) {
     let plan = r.spec.plan(doc.display.width(), doc.display.height());
     let suffix = if app.s.resize_suffix.is_empty() { format!("_{}", plan.width) } else { app.s.resize_suffix.clone() };
     let name = format!("{stem}{suffix}.{}", fmt.ext_for(&r.src_ext));
-    let dir = app.s.resize_dest.clone().or(src_path.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf()))).or_else(|| app.dialog_dir()).unwrap_or_default();
+    let dir = app.s.resize_dest.clone().unwrap_or_else(|| match &src_path {
+        Some(p) => crate::settings::output_folder_for(p, &app.s),
+        None => app.dialog_dir().unwrap_or_default(),
+    });
     let ext = fmt.ext_for(&r.src_ext).to_string();
     let mut exts: Vec<&str> = vec![ext.as_str()];
     if fmt.ext() != ext {
@@ -770,7 +773,7 @@ fn run_export(app: &mut App, ctx: &egui::Context, chosen: Option<std::path::Path
         let out = match chosen {
             Some(p) => p,
             None => {
-                let dir = doc.path.as_ref().or(doc.project_path.as_ref()).and_then(|p| p.parent()).map(|d| d.to_path_buf()).unwrap_or_default();
+                let dir = doc.path.as_ref().or(doc.project_path.as_ref()).map(|p| crate::settings::output_folder_for(p, &app.s)).unwrap_or_default();
                 let ext = ext.to_string();
                 app.pick_save("Export", dir.join(name), &[ext.as_str()], |a, c, p| run_export(a, c, Some(p)));
                 return;
@@ -809,7 +812,7 @@ fn run_export(app: &mut App, ctx: &egui::Context, chosen: Option<std::path::Path
         let out = match chosen {
             Some(p) => p,
             None => {
-                let dir = files.first().and_then(|f| f.parent()).map(|d| d.to_path_buf()).or_else(|| app.dialog_dir()).unwrap_or_default();
+                let dir = files.first().map(|f| crate::settings::output_folder_for(f, &app.s)).or_else(|| app.dialog_dir()).unwrap_or_default();
                 app.pick_save("Export PDF", dir.join("export.pdf"), &["pdf"], |a, c, p| run_export(a, c, Some(p)));
                 return;
             }
@@ -840,7 +843,7 @@ fn run_export(app: &mut App, ctx: &egui::Context, chosen: Option<std::path::Path
         let dir = match chosen {
             Some(p) => p,
             None => {
-                let start = files.first().and_then(|f| f.parent()).map(|d| d.to_path_buf());
+                let start = files.first().map(|f| crate::settings::output_folder_for(f, &app.s));
                 app.pick_folder("Choose the output folder", start, |a, c, p| run_export(a, c, Some(p)));
                 return;
             }

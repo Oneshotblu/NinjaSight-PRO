@@ -260,6 +260,97 @@ impl App {
         self.view.pan = self.view.fit_area.center() - self.view.canvas.center();
     }
 
+    /// Window placement check run on a short schedule after start-up and after every
+    /// maximize / restore / monitor change (see `sync_window`), not only by the slow guard.
+    fn window_sync_tick(&mut self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        {
+            const STEPS: [f32; 4] = [0.15, 0.5, 1.2, 2.5];
+            if crate::winsys::main_hwnd() == 0 {
+                return;
+            }
+            let step = {
+                let mut s = WIN_SYNC.lock().unwrap();
+                let Some(t0) = s.t0 else { return };
+                let el = t0.elapsed().as_secs_f32();
+                if s.step >= STEPS.len() {
+                    s.t0 = None;
+                    return;
+                }
+                if el < STEPS[s.step] {
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f32(STEPS[s.step] - el));
+                    return;
+                }
+                s.step += 1;
+                s.step
+            };
+            self.sync_window(ctx, "settle", step == STEPS.len());
+        }
+        #[cfg(not(windows))]
+        let _ = ctx;
+    }
+
+    /// Makes sure a maximized window's client area is exactly the monitor's work area
+    /// and agrees with the interface's own rectangle; if not it is placed there by hand.
+    /// Returns true when it moved the window. Writes `window-diagnostics.txt` on a
+    /// correction and (with `log`) once when the placement has settled.
+    #[cfg(windows)]
+    fn sync_window(&mut self, ctx: &egui::Context, why: &str, log: bool) -> bool {
+        use crate::winsys::{IRect, WinFix};
+        let hwnd = crate::winsys::main_hwnd();
+        let Some(g) = crate::winsys::window_geom(hwnd) else { return false };
+        let (ppp, inner) = ctx.input(|i| (i.pixels_per_point(), i.viewport().inner_rect));
+        let einner = inner.map(|r| IRect { l: (r.min.x * ppp).round() as i32, t: (r.min.y * ppp).round() as i32, r: (r.max.x * ppp).round() as i32, b: (r.max.y * ppp).round() as i32 });
+        let want_max = self.maximized && !self.fullscreen;
+        let plan = crate::winsys::plan_window_fix(g.window, g.client, g.work, einner, want_max);
+        // winit keeps WS_CAPTION on undecorated windows (it hides the caption in WM_NCCALCSIZE).
+        // The photo's strip is as tall as the system caption (23 px at 100 %), so on a maximized
+        // window the caption bits are removed too, even when the rectangles look right.
+        let caption = want_max && g.style & 0x00C0_0000 == 0x00C0_0000;
+        let rect = match plan {
+            WinFix::Place(r) | WinFix::Resync(r) => Some(r),
+            WinFix::Ok if caption => Some(g.window),
+            WinFix::Ok => None,
+        };
+        let mut placed = false;
+        if let Some(r) = rect {
+            // At most 8 corrections per run: a window that cannot be fixed must not be fought forever.
+            let mut s = WIN_SYNC.lock().unwrap();
+            if s.placed < 8 {
+                s.placed += 1;
+                placed = crate::winsys::place_window(hwnd, r, caption);
+            }
+        }
+        let log_settled = log && std::mem::take(&mut WIN_SYNC.lock().unwrap().log_settled);
+        if placed || log_settled {
+            let rc = |r: IRect| format!("{},{} {}x{}", r.l, r.t, r.r - r.l, r.b - r.t);
+            let after = crate::winsys::window_geom(hwnd).filter(|_| placed).map(|a| format!(" -> client {} window {}", rc(a.client), rc(a.window))).unwrap_or_default();
+            let line = format!(
+                "{} [{why}] maximized={} fullscreen={} window {} client {} (origin {},{}) monitor {} work {} dpi {} style {:#x} egui inner {} ppp {:.3} fix {plan:?} strip_caption {caption}{after}",
+                chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+                self.maximized,
+                self.fullscreen,
+                rc(g.window),
+                rc(g.client),
+                g.client.l,
+                g.client.t,
+                rc(g.monitor),
+                rc(g.work),
+                g.dpi,
+                g.style,
+                einner.map(rc).unwrap_or_else(|| "?".into()),
+                ppp
+            );
+            append_window_diagnostics(&line);
+        }
+        if placed {
+            // Look again (and log the result) without giving the correction budget back.
+            let mut s = WIN_SYNC.lock().unwrap();
+            (s.t0, s.step, s.log_settled) = (Some(std::time::Instant::now()), 0, true);
+        }
+        placed
+    }
+
     /// Guards against clicks landing beside the buttons: on some PCs (display
     /// scaling, maximized borderless windows, graphics drivers) the drawing
     /// surface and the window's real client area drift apart after maximizing or
@@ -273,7 +364,15 @@ impl App {
             use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
             use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetCursorPos};
             let hwnd = crate::winsys::main_hwnd();
-            if hwnd == 0 || self.align_fixes >= 4 {
+            if hwnd == 0 {
+                return;
+            }
+            // First the window's own placement (client origin, not only size and cursor).
+            if self.sync_window(ctx, "periodic", false) {
+                self.align_strikes = 0;
+                return;
+            }
+            if self.align_fixes >= 4 {
                 return;
             }
             let hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
@@ -431,6 +530,39 @@ impl App {
     }
 }
 
+/// Schedule of the placement checks (`App::window_sync_tick`).
+struct WinSync {
+    t0: Option<std::time::Instant>,
+    step: usize,
+    /// Write a diagnostics line when the checks of this run end (start-up and after a correction).
+    log_settled: bool,
+    /// Corrections made so far (capped).
+    placed: u32,
+}
+
+static WIN_SYNC: std::sync::Mutex<WinSync> = std::sync::Mutex::new(WinSync { t0: None, step: 0, log_settled: false, placed: 0 });
+
+/// Starts a run of placement checks (0.15, 0.5, 1.2 and 2.5 s from now); call after a
+/// maximize / restore / monitor move. `log`: also record the final state in the diagnostics.
+pub fn start_window_sync(log: bool) {
+    let mut s = WIN_SYNC.lock().unwrap();
+    s.t0 = Some(std::time::Instant::now());
+    s.step = 0;
+    s.placed = 0;
+    s.log_settled |= log;
+}
+
+/// Adds one line to `window-diagnostics.txt` in the data folder (the last 49 lines are kept).
+#[cfg(windows)]
+fn append_window_diagnostics(line: &str) {
+    let path = settings::data_dir().join("window-diagnostics.txt");
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<&str> = old.lines().collect();
+    lines.push(line);
+    let keep = lines.len().saturating_sub(49);
+    let _ = std::fs::write(&path, lines[keep..].join("\n") + "\n");
+}
+
 /// Idle diagnostic state (frames drawn without input, and why).
 pub struct IdleProbe {
     started: std::time::Instant,
@@ -464,6 +596,7 @@ impl App {
         if self.first_frame {
             self.first_frame = false;
             self.apply_window_mode(&ctx);
+            start_window_sync(true);
         }
         if let Some(p) = self.pending_open.take() {
             self.guarded(&ctx, Pending::Open(p));
@@ -493,6 +626,7 @@ impl App {
         if max != self.maximized {
             self.maximized = max;
             self.pending_fit = self.view.fit;
+            start_window_sync(false);
         }
         if moved {
             self.last_activity = now;
@@ -524,8 +658,11 @@ impl App {
         }
 
         self.apply_zoom(&ctx);
-        if self.frame_no % 30 == 0 && self.screenshot.is_none() {
-            self.check_pointer_alignment(&ctx);
+        if self.screenshot.is_none() {
+            self.window_sync_tick(&ctx);
+            if self.frame_no % 30 == 0 {
+                self.check_pointer_alignment(&ctx);
+            }
         }
         // System-wide screenshot shortcut.
         if self.hotkey_rx.as_ref().map(|rx| rx.try_recv().is_ok()).unwrap_or(false) {

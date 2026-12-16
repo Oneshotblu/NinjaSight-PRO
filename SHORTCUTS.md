@@ -68,8 +68,9 @@ All shortcuts can be changed in Settings › Shortcuts.
 | Double-click | Fullscreen · edit text in annotation mode |
 | Right-click | Context menu |
 | Shift while drawing | Square / circle, 15° angles, keep proportions |
+| Ctrl+click (Edit) | Add / remove an object (and its group) from the selection; Ctrl+drag from empty space adds to the selection |
 | Ctrl+drag (any tool) | Move an existing annotation |
-| Ctrl while rotating | Rotation handle, end of a line / arrow, Angle field: 15° steps |
+| Shift while rotating | Rotation handle, end of a line / arrow, Angle field: 15° steps |
 | Clone properties, Ctrl+click | Give the copied properties to several objects (Esc stops) |
 | Vectorized pen, Alt+drag a handle | Corner point (the two handles move separately) |
 | Wheel over the thumbnail strip | Previous / next picture (carousel) |

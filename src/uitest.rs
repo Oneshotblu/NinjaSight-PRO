@@ -503,7 +503,7 @@ pub fn run(dir: &Path) -> i32 {
         }
         app.tool = Tool::Select;
 
-        // Ctrl while turning the rotation handle: 15° steps.
+        // Shift while turning the rotation handle: 15° steps.
         app.selection = vec![901];
         d.idle(&mut app, 2);
         let a = app.doc.as_ref().and_then(|x| x.annotations.iter().find(|a| a.id == 901)).cloned().unwrap();
@@ -515,19 +515,44 @@ pub fn run(dir: &Path) -> i32 {
             let ang = 23f32.to_radians();
             let r = start.distance(c);
             let end = pos2(c.x + r * ang.sin(), c.y - r * ang.cos());
-            d.mods = Modifiers::CTRL;
+            d.mods = Modifiers::SHIFT;
             d.frame(&mut app, vec![Event::PointerMoved(start)]);
-            d.frame(&mut app, vec![Event::PointerButton { pos: start, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::CTRL }]);
+            d.frame(&mut app, vec![Event::PointerButton { pos: start, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::SHIFT }]);
             for i in 1..=10 {
                 let p = start + (end - start) * (i as f32 / 10.0);
                 d.frame(&mut app, vec![Event::PointerMoved(p)]);
             }
-            d.frame(&mut app, vec![Event::PointerButton { pos: end, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::CTRL }]);
+            d.frame(&mut app, vec![Event::PointerButton { pos: end, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::SHIFT }]);
             d.mods = Modifiers::NONE;
             d.idle(&mut app, 2);
         }
         let rot = app.doc.as_ref().and_then(|x| x.annotations.iter().find(|a| a.id == 901)).map(|a| a.rotation).unwrap_or(0.0);
-        check("Ctrl + rotation handle turns in 15° steps", rot != 0.0 && (rot / 15.0 - (rot / 15.0).round()).abs() < 1e-3, format!("{rot}°"));
+        check("Shift + rotation handle turns in 15° steps", rot != 0.0 && (rot / 15.0 - (rot / 15.0).round()).abs() < 1e-3, format!("{rot}°"));
+
+        // Ctrl+click adds to the selection; Shift+click just selects that object.
+        {
+            let click_with = |d: &mut Driver, app: &mut App, p: Pos2, mods: Modifiers| {
+                d.mods = mods;
+                d.frame(app, vec![Event::PointerMoved(p)]);
+                d.frame(app, vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: mods }]);
+                d.frame(app, vec![Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: mods }]);
+                d.idle(app, 2);
+                d.mods = Modifiers::NONE;
+            };
+            app.tool = Tool::Select;
+            app.selection.clear();
+            d.idle(&mut app, 2);
+            let p1 = crate::canvas::to_screen(&app, P::new(350.0, 300.0));
+            let p2 = crate::canvas::to_screen(&app, P::new(900.0, 700.0));
+            click_with(&mut d, &mut app, p1, Modifiers::NONE);
+            click_with(&mut d, &mut app, p2, Modifiers::CTRL);
+            let ctrl_sel = app.selection.clone();
+            click_with(&mut d, &mut app, p1, Modifiers::SHIFT);
+            let shift_sel = app.selection.clone();
+            check("Ctrl+click selects several objects", ctrl_sel.len() == 2 && ctrl_sel.contains(&901) && ctrl_sel.contains(&902), format!("{ctrl_sel:?}"));
+            check("Shift+click selects just that object", shift_sel == vec![901], format!("{shift_sel:?}"));
+            app.selection.clear();
+        }
 
         // The size values in Edit do not depend on the interface being shown.
         let u1 = app.unit();

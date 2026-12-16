@@ -987,6 +987,13 @@ fn save_picture_ex(app: &mut App, ctx: &egui::Context, overwrite: bool, chosen: 
             app.error("This GIF is animated: overwriting it would keep only one frame. Use “Save a copy”.");
             return;
         }
+        if path.starts_with(crate::settings::data_dir().join("screenshots")) {
+            // Internal capture: overwrite in the configured screenshot folder, never in AppData.
+            let dir = crate::settings::output_folder_for(&path, &app.s);
+            if let Some(name) = path.file_name() {
+                path = imaging::unique_path(&dir.join(name));
+            }
+        }
         if crate::formats::is_raw_ext(&ext) && ext != "dng" {
             // A camera RAW file is never rewritten: the edit is saved beside it as DNG,
             // the open RAW format.
@@ -1024,7 +1031,7 @@ fn save_picture_ex(app: &mut App, ctx: &egui::Context, overwrite: bool, chosen: 
         let out = match chosen {
             Some(p) => p,
             None => {
-                let dir = src.as_ref().and_then(|p| p.parent()).map(|d| d.to_path_buf()).unwrap_or_default();
+                let dir = src.as_ref().map(|p| crate::settings::output_folder_for(p, &app.s)).unwrap_or_default();
                 let mut exts: Vec<String> = vec![ext.clone()];
                 for e in ["jpg", "jpeg", "png", "webp", "tif", "tiff", "bmp", "heic", "avif", "gif", "tga", "jp2", "dng"] {
                     if !exts.iter().any(|x| x == e) {

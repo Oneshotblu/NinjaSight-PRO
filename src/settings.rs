@@ -183,11 +183,10 @@ impl Default for ShotSettings {
     }
 }
 
-/// Where collages are saved and how they are named.
+/// Folder for new collages (None = same as the configured screenshot folder).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct CollageSettings {
-    /// Folder for new collages (default: Pictures\Collage).
     pub folder: Option<PathBuf>,
     /// File name pattern; tokens {date} {time} {counter} {count} (pictures in it) {layout}.
     pub pattern: String,
@@ -204,11 +203,9 @@ impl Default for CollageSettings {
 }
 
 impl CollageSettings {
+    /// Old default collage folder (before 1.3.0: collages followed the screenshots folder).
     pub fn default_folder() -> PathBuf {
         dirs::picture_dir().unwrap_or_else(|| dirs::home_dir().unwrap_or_default()).join("Collage")
-    }
-    pub fn folder(&self) -> PathBuf {
-        self.folder.clone().unwrap_or_else(Self::default_folder)
     }
     /// File name (with extension) from the pattern.
     pub fn file_name(&self, counter: u32, count: usize, layout: &str, ext: &str) -> String {
@@ -333,6 +330,9 @@ pub struct Settings {
     pub show_recent_projects: bool,
     /// Look for a newer version on GitHub (at start and every 12 hours).
     pub check_updates: bool,
+    /// Maximum size of the thumbnail cache folder.
+    #[serde(default = "default_thumb_cache_mb")]
+    pub thumb_cache_mb: u32,
     pub shot: ShotSettings,
     pub collage: CollageSettings,
     /// Settings migrations already applied (missing in older files = 0).
@@ -425,9 +425,10 @@ impl Default for Settings {
             first_run_done: false,
             show_recent_projects: true,
             check_updates: true,
+            thumb_cache_mb: default_thumb_cache_mb(),
             shot: ShotSettings::default(),
             collage: CollageSettings::default(),
-            migrated: 1,
+            migrated: 2,
         };
         s.resize_spec.filter = Filter::Lanczos;
         s.resize_encode.format = OutFormat::Original;
@@ -514,6 +515,23 @@ pub fn data_dir() -> PathBuf {
     .clone()
 }
 
+pub fn default_thumb_cache_mb() -> u32 {
+    500
+}
+
+/// Folder proposed for a file saved or exported from `src`: the configured
+/// screenshot folder when `src` is a capture in the program's data folder
+/// (e.g. opened from the screenshot overlay's Edit), otherwise the folder of `src`.
+pub fn output_folder_for(src: &Path, s: &Settings) -> PathBuf {
+    if src.starts_with(data_dir().join("screenshots")) {
+        let f = s.shot.folder.clone().unwrap_or_else(crate::screenshot::default_folder);
+        let _ = std::fs::create_dir_all(&f);
+        f
+    } else {
+        src.parent().map(Path::to_path_buf).unwrap_or_default()
+    }
+}
+
 pub fn cache_dir() -> PathBuf {
     let d = if is_portable() {
         data_dir().join("cache")
@@ -533,6 +551,12 @@ pub fn recovery_dir() -> PathBuf {
 impl Settings {
     pub fn path() -> PathBuf {
         data_dir().join("settings.json")
+    }
+
+    /// Folder for a collage: the one chosen in Settings › Collage, or the
+    /// configured screenshot folder when none was chosen.
+    pub fn collage_folder(&self) -> PathBuf {
+        self.collage.folder.clone().unwrap_or_else(|| self.shot.folder.clone().unwrap_or_else(crate::screenshot::default_folder))
     }
 
     pub fn load() -> Settings {
@@ -558,6 +582,18 @@ impl Settings {
             }
             self.shot.hide_window = false;
             self.migrated = 1;
+        }
+        if self.migrated < 2 {
+            // 1.3.0: collages follow the screenshot folder; the old default
+            // Pictures\Collage (or home\Collage) becomes "same as screenshots".
+            let old = CollageSettings::default_folder();
+            let old_home = dirs::home_dir().unwrap_or_default().join("Collage");
+            if let Some(f) = &self.collage.folder {
+                if *f == old || *f == old_home {
+                    self.collage.folder = None;
+                }
+            }
+            self.migrated = 2;
         }
     }
 

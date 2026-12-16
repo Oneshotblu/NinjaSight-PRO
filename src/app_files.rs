@@ -256,6 +256,7 @@ impl App {
         }
         self.s.last_monitor = Some(i);
         self.pending_fit = self.view.fit;
+        crate::app_frame::start_window_sync(false);
     }
 
     /// Index of the monitor the window is on now.
@@ -431,11 +432,9 @@ impl App {
                 let dir = doc
                     .path
                     .as_ref()
-                    .and_then(|p| p.parent())
-                    .or(doc.project_path.as_ref().and_then(|p| p.parent()))
-                    .map(Path::to_path_buf)
-                    .or_else(|| self.dialog_dir())
-                    .unwrap_or_default();
+                    .or(doc.project_path.as_ref())
+                    .map(|p| crate::settings::output_folder_for(p, &self.s))
+                    .unwrap_or_else(|| self.dialog_dir().unwrap_or_default());
                 self.pick_save("Save NinjaSight project", dir.join(format!("{stem}.pvp")), &["pvp"], move |app, ctx, mut p| {
                     if !imaging::is_project_path(&p) {
                         p.set_extension("pvp");

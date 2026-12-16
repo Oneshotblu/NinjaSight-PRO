@@ -24,6 +24,15 @@ Grab the latest package from the **[Releases](https://github.com/Oneshotblu/Ninj
 
 No account, no cloud, nothing to sign up for.
 
+### Installing
+
+The setup asks **Install for**:
+
+- **All users of this PC**: the program goes to `C:\Program Files\NinjaSight Pro` (the Program Files folder of your Windows) and every Windows account on this PC gets it. Installing and updating asks for administrator permission: Windows shows its prompt.
+- **Only me**: the program goes to your own folder (`%LOCALAPPDATA%\Programs\NinjaSight Pro`) and only this Windows account gets it. It never asks for permission.
+
+The setup starts on *All users* when this account is an administrator, and on *Only me* otherwise (it says so). If the Windows prompt is refused, a button installs the program only for you instead. When you install for all users, a copy that was installed only for you is removed (your settings are kept); the other way round, a copy for all users stays until you remove it from the setup's last page or from *Apps & features*. Starting the setup again on an installed copy offers a one-click update of the same place.
+
 ## Screenshots
 
 | Viewer | Edit and annotate |
@@ -53,7 +62,7 @@ No account, no cloud, nothing to sign up for.
 - Crop with fine rotation (straighten a tilted horizon), perspective correction, zoom to pixel level, white balance, levels, curves, sharpness, HDR fix, upscale.
 - Repair and Colorize for old photos: removes yellowing, dust, scratches and grain; adds natural colours — all computed on your computer.
 - Clone stamp, eyedropper, patch (rectangle or brush), shadow and angle on every object, any installed Windows font.
-- Everything stays a separate, editable object: move, resize, rotate, group, copy/paste, undo/redo, objects panel.
+- Everything stays a separate, editable object: move, resize, rotate, group, copy/paste, undo/redo, objects panel. Ctrl+click selects several (Ctrl+drag = rubber band), Shift = 15° angles, square/circle, keep proportions.
 - Projects (`.pvp`) keep the original picture plus every annotation, so a file can be reopened and changed later; safe saving with checksums and automatic recovery every 30 s.
 
 ### Resize and batch
@@ -94,7 +103,7 @@ No account, no cloud, nothing to sign up for.
 ### Windows integration
 - "Open with NinjaSight Pro" for every picture type, "Resize with" and "Find duplicates with" on folders.
 - `.pvp` association, Default-apps registration, optional screenshot entries in the desktop and folder menus.
-- Installed per user without administrator rights, or for all users; the uninstaller is listed in Apps & features.
+- Installed for you (no administrator permission) or for all users (Program Files, administrator permission); the uninstaller is listed in Apps & features.
 - Settings are stored per user with a fallback folder that is shown when the usual one is not writable.
 
 ## Keyboard shortcuts

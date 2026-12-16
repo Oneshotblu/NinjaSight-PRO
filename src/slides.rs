@@ -364,7 +364,7 @@ fn collage_window(app: &mut App, ctx: &egui::Context) {
     let main_tiles: Vec<(Rect, egui::TextureId)> = app.tex.as_ref().map(|t| t.tiles.iter().map(|(r, h)| (*r, h.id())).collect()).unwrap_or_default();
     let main_name = app.doc.as_ref().map(|d| d.title()).unwrap_or_default();
     let ask = app.s.collage.ask;
-    let collage_folder = app.s.collage.folder();
+    let collage_folder = app.s.collage_folder();
     let mut open_settings = false;
     egui::Window::new(tr("Collage")).order(egui::Order::Foreground)
         .open(&mut open)
@@ -630,7 +630,7 @@ fn collage_window(app: &mut App, ctx: &egui::Context) {
         let count = app.slides.list.iter().filter(|s| s.in_collage && s.size[0] > 0).count() + with_main as usize;
         app.slides.collage_counter += 1;
         let name = app.s.collage.file_name(app.slides.collage_counter, count, layout, ext);
-        let folder = app.s.collage.folder();
+        let folder = app.s.collage_folder();
         if app.s.collage.ask {
             app.pick_save("Save collage", folder.join(name), &[ext], |a, c, out| make_collage(a, c, out));
         } else {
