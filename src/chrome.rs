@@ -278,10 +278,11 @@ pub fn overlays(app: &mut App, ctx: &egui::Context) {
     // Close X for the hidden interface (near the top-right corner only).
     hidden_close(app, ctx, full);
 
-    // Toasts and running tasks (always visible).
+    // Toasts and running tasks (always visible): bottom-left, bottom edge at the
+    // bottom toolbar's outer margin, stacking upward; same place when the toolbar is hidden.
     let now = App::now(ctx);
     app.toasts.retain(|t| t.until > now);
-    let mut y = canvas.max.y - (if alpha > 0.01 { 84.0 } else { 20.0 });
+    let mut y = canvas.max.y - 12.0;
     let tasks: Vec<String> = app.tasks.iter().map(|t| t.label.clone()).collect();
     let mut reveal_click: Option<std::path::PathBuf> = None;
     let mut dismiss: Option<usize> = None;
@@ -289,11 +290,11 @@ pub fn overlays(app: &mut App, ctx: &egui::Context) {
         let is_task = i == usize::MAX;
         // Notices let clicks through to the picture below, unless they offer a link.
         let has_link = !is_task && app.toasts.get(i).map(|t| t.reveal.is_some()).unwrap_or(false);
-        egui::Area::new(Id::unique(("toast", i, label.clone())))
+        let area = egui::Area::new(Id::unique(("toast", i, label.clone())))
             .order(Order::Tooltip)
             .interactable(has_link)
-            .fixed_pos(pos2(canvas.center().x, y))
-            .pivot(Align2::CENTER_BOTTOM)
+            .fixed_pos(pos2(canvas.min.x + 12.0, y))
+            .pivot(Align2::LEFT_BOTTOM)
             .show(ctx, |ui| {
                 egui::Frame::new()
                     .fill(if dark { Color32::from_rgb(44, 46, 52) } else { Color32::from_rgb(255, 255, 255) })
@@ -321,7 +322,7 @@ pub fn overlays(app: &mut App, ctx: &egui::Context) {
                         });
                     });
             });
-        y -= 46.0;
+        y = area.response.rect.min.y - 8.0;
     }
     if let Some(p) = reveal_click {
         crate::explorer::show_in_explorer(&p);

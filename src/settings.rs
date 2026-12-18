@@ -279,6 +279,9 @@ pub struct Settings {
     pub magnifier_zoom: f32,
     pub magnifier_radius: f32,
     pub point_radius: f32,
+    /// Include annotations in the picture when saving from Edit (Overwrite / Save a copy).
+    #[serde(default = "default_true")]
+    pub include_annotations: bool,
     pub show_objects_panel: bool,
     pub show_adjust_panel: bool,
     pub show_histogram: bool,
@@ -383,6 +386,7 @@ impl Default for Settings {
             magnifier_zoom: 2.5,
             magnifier_radius: 70.0,
             point_radius: 6.0,
+            include_annotations: true,
             show_objects_panel: false,
             show_adjust_panel: true,
             show_histogram: true,
@@ -428,7 +432,7 @@ impl Default for Settings {
             thumb_cache_mb: default_thumb_cache_mb(),
             shot: ShotSettings::default(),
             collage: CollageSettings::default(),
-            migrated: 2,
+            migrated: 3,
         };
         s.resize_spec.filter = Filter::Lanczos;
         s.resize_encode.format = OutFormat::Original;
@@ -519,6 +523,10 @@ pub fn default_thumb_cache_mb() -> u32 {
     500
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Folder proposed for a file saved or exported from `src`: the configured
 /// screenshot folder when `src` is a capture in the program's data folder
 /// (e.g. opened from the screenshot overlay's Edit), otherwise the folder of `src`.
@@ -570,7 +578,7 @@ impl Settings {
     }
 
     /// One-time changes to settings saved by older versions.
-    fn migrate(&mut self) {
+    pub(crate) fn migrate(&mut self) {
         // The numbering style of new notes and markers is one setting.
         self.ann_style.number_style = self.numbering;
         if self.migrated < 1 {
@@ -594,6 +602,13 @@ impl Settings {
                 }
             }
             self.migrated = 2;
+        }
+        if self.migrated < 3 {
+            // 1.3.2: folders sort by Name ascending and saved pictures include annotations.
+            self.sort = SortMode::Name;
+            self.sort_desc = false;
+            self.include_annotations = true;
+            self.migrated = 3;
         }
     }
 

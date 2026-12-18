@@ -2,6 +2,11 @@
 
 Version history of NinjaSight Pro, newest first; the setup and the update window read the "### New in X.Y.Z" sections below.
 
+### New in 1.3.2
+- **Folders open sorted by name (A to Z)** in the viewer by default; you can still change the order and it is kept.
+- **Notices on the left:** messages about finished actions appear at the bottom-left, level with the bottom toolbar, stacking upward.
+- **"Include annotations in the picture" is on by default** in Edit (Overwrite the original / Save a copy).
+
 ### New in 1.3.1
 - **Thumbnails for projects in Explorer:** .pvp projects show their picture with a small PVP patch in Windows Explorer.
 - **Install for all users or only for you:** the setup asks "Install for": *All users* puts the program in Program Files (Windows asks for administrator permission, and if you refuse you can install only for you instead), *Only me* needs no permission. Moving to all users removes the copy that was installed only for you (settings are kept), and uninstalling a copy for all users asks for permission by itself.

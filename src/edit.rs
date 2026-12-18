@@ -501,7 +501,6 @@ pub struct EditState {
     crop_drag: Option<CropDrag>,
     pub persp: Option<[P; 4]>,
     persp_drag: Option<usize>,
-    pub include_annotations: bool,
     pub confirm_overwrite: bool,
     pub keep_backup: bool,
     pub busy: bool,
@@ -585,7 +584,6 @@ impl Default for EditState {
             crop_drag: None,
             persp: None,
             persp_drag: None,
-            include_annotations: false,
             confirm_overwrite: false,
             keep_backup: true,
             busy: false,
@@ -962,7 +960,7 @@ pub fn picture_to_save(base: &RgbaImage, anns: &[Annotation], include_annotation
 /// `chosen`: the copy's file, picked in the image browser (None asks for it first).
 fn save_picture_ex(app: &mut App, ctx: &egui::Context, overwrite: bool, chosen: Option<std::path::PathBuf>) {
     let Some(d) = app.doc.as_ref() else { return };
-    let include = app.edit.include_annotations && d.annotations.iter().any(|a| a.visible);
+    let include = app.s.include_annotations && d.annotations.iter().any(|a| a.visible);
     let display = d.display.clone();
     let anns = d.annotations.clone();
     // The original's other metadata (XMP, IPTC, comments) travels with the saved picture.
@@ -1707,7 +1705,7 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
                     section(ui, "Save picture");
                     let has_ann = app.doc.as_ref().map(|d| !d.annotations.is_empty()).unwrap_or(false);
                     if has_ann {
-                        ui.checkbox(&mut app.edit.include_annotations, "Include annotations in the picture");
+                        ui.checkbox(&mut app.s.include_annotations, "Include annotations in the picture");
                         ui.label(egui::RichText::new("Vignette, blur and pixelate are always part of the saved picture.").size(11.0).weak());
                     }
                     let can_overwrite = app.doc.as_ref().map(|d| d.path.is_some()).unwrap_or(false);
@@ -1893,7 +1891,7 @@ pub fn modals(app: &mut App, ctx: &egui::Context) {
             ui.label("How do you want to keep your changes?");
             ui.add_space(6.0);
             if has_ann {
-                ui.checkbox(&mut app.edit.include_annotations, "Include annotations in the picture");
+                ui.checkbox(&mut app.s.include_annotations, "Include annotations in the picture");
                 ui.label(egui::RichText::new("Vignette, blur and pixelate are always part of the saved picture.").size(11.0).weak());
             }
             let w = ui.available_width();

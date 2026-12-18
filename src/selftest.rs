@@ -1264,6 +1264,28 @@ pub fn run(dir: &Path) -> i32 {
         t.check("window placement: a window that is not maximized is left alone", floating == WinFix::Ok, format!("{floating:?}"));
     }
 
+    // 1.3.2: folder order and annotations defaults, and the one-time settings migration.
+    {
+        use crate::settings::{Settings, SortMode};
+        let d = Settings::default();
+        t.check("default folder sort is Name ascending", d.sort == SortMode::Name && !d.sort_desc, format!("{:?} desc={}", d.sort, d.sort_desc));
+        t.check("default includes annotations in the picture", d.include_annotations, String::new());
+        let mut old = serde_json::to_value(Settings::default()).unwrap();
+        old["sort"] = serde_json::json!("Modified");
+        old["sort_desc"] = serde_json::json!(true);
+        old["include_annotations"] = serde_json::json!(false);
+        old["migrated"] = serde_json::json!(2);
+        let mut s: Settings = serde_json::from_value(old).unwrap();
+        s.migrate();
+        t.check("old settings switch to Name ascending and include annotations once", s.sort == SortMode::Name && !s.sort_desc && s.include_annotations, format!("{:?} desc={} include={}", s.sort, s.sort_desc, s.include_annotations));
+        s.sort = SortMode::Size;
+        s.sort_desc = true;
+        s.include_annotations = false;
+        let mut again: Settings = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+        again.migrate();
+        t.check("changed folder order and annotation choice are kept after the migration", again.sort == SortMode::Size && again.sort_desc && !again.include_annotations, format!("{:?} desc={} include={}", again.sort, again.sort_desc, again.include_annotations));
+    }
+
     println!("\n{} passed, {} failed", t.pass, t.fail);
     if t.fail == 0 { 0 } else { 1 }
 }
