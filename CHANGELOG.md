@@ -2,6 +2,10 @@
 
 Version history of NinjaSight Pro, newest first; the setup and the update window read the "### New in X.Y.Z" sections below.
 
+### New in 1.3.6
+- **Burst screenshot mode:** switch it on in Settings › Screenshot › Burst mode (Ctrl+Shift+B, or *Burst screenshot* in the camera menu). Choose an area as for a normal screenshot, but on the live screen, so a video keeps playing; then every click inside the area saves a picture of it in the burst folder (the screenshot folder unless you pick another), numbered in click order. A thin frame outside the area and a small bar with the shot counter, *Change area* and *Stop* stay on screen; Esc, Stop or the shortcut again ends it.
+- **Fixed:** a video behind NinjaSight Pro without background froze — the transparent window no longer counts as covering for the browser (also while panning the picture), and the start-up flicker is gone.
+
 ### New in 1.3.5
 - **Version shown, check on demand:** the start screen shows the version in use, and Settings › Updates shows the installed version and the last check result, with a “Check for updates now” button that looks for a newer version at once (the installer is only downloaded and run if you ask).
 

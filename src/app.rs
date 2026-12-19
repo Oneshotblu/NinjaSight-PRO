@@ -360,8 +360,13 @@ pub struct App {
     pub chrome_hidden: bool,
     pub last_activity: f64,
     pub fullscreen: bool,
+    /// Windows has the main window maximized.
     pub maximized: bool,
     pub always_on_top_applied: Option<bool>,
+    /// Times `apply_transparent_style` had to put the main window's ex-style right again (winit had rewritten it).
+    pub ex_fixes: u32,
+    /// The first re-application during a drag has been written to the diagnostics.
+    pub ex_fix_drag_logged: bool,
     // Dialogs
     pub show_settings: bool,
     pub settings_tab: usize,
@@ -604,6 +609,8 @@ impl App {
             last_activity: 0.0,
             fullscreen: false,
             maximized: false,
+            ex_fixes: 0,
+            ex_fix_drag_logged: false,
             always_on_top_applied: None,
             show_settings: false,
             settings_tab: crate::settings_ui::TAB_GENERAL,
@@ -709,6 +716,7 @@ impl App {
             crate::winsys::hold_marker(crate::winsys::APP_MARKER);
             let hk = crate::winsys::Hotkey::parse(&app.s.shot.hotkey);
             let rx = crate::winsys::start_hotkey_thread(hk, ctx.clone());
+            crate::winsys::set_burst_hotkey(app.s.shot.burst_hotkey());
             app.hotkey_rx = Some(crate::screenshot::bridge_hotkey(rx, ctx.clone(), crate::shotnative::spawn_capture));
             // "Always ready": make sure the background helper of the installed copy runs.
             if app.s.shot.always_ready && crate::explorer::running_installed() {

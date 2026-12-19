@@ -21,7 +21,7 @@ impl App {
             // Ctrl+C / Ctrl+X / Ctrl+V arrive as Copy / Cut / Paste events (not key
             // presses): in Edit they copy, cut and paste the selected objects.
             match &e {
-                egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) if !typing && self.mode == Mode::Annotate && self.recording_shortcut.is_none() && !self.shot.recording_hotkey => {
+                egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) if !typing && self.mode == Mode::Annotate && self.recording_shortcut.is_none() && !self.shot.recording_hotkey && !self.shot.recording_burst_hotkey => {
                     match e {
                         egui::Event::Copy | egui::Event::Cut => {
                             let n = self.selection.len();
@@ -62,6 +62,18 @@ impl App {
                     }
                 }
                 self.shot.recording_hotkey = false;
+                continue;
+            }
+            if self.shot.recording_burst_hotkey {
+                if key != egui::Key::Escape {
+                    let combo = crate::shortcuts::combo_text(key, modifiers);
+                    let combo = if modifiers.mac_cmd { format!("Win+{combo}") } else { combo };
+                    match crate::winsys::Hotkey::parse(&combo) {
+                        Some(_) => self.s.shot.burst.hotkey = combo,
+                        None => self.error(format!("“{combo}” cannot be used as a system-wide shortcut.")),
+                    }
+                }
+                self.shot.recording_burst_hotkey = false;
                 continue;
             }
             if let Some(a) = self.recording_shortcut {
@@ -166,6 +178,9 @@ impl App {
         // Take the screenshot shortcut back once the background helper has released it.
         if self.hotkey_rx.is_some() && !crate::winsys::hotkey_registered() {
             crate::winsys::set_hotkey(crate::winsys::Hotkey::parse(&self.s.shot.hotkey));
+        }
+        if self.hotkey_rx.is_some() {
+            crate::winsys::set_burst_hotkey(self.s.shot.burst_hotkey());
         }
         // Thumbnails of files changed on disk (resized, edited…) are made again.
         if self.s.show_thumbstrip || self.show_browser {
@@ -290,8 +305,44 @@ impl App {
         let _ = ctx;
     }
 
-    /// Makes sure a maximized window's client area is exactly the monitor's work area
-    /// (1 px shorter at the bottom while transparent) and agrees with the interface's own rectangle; if not it is placed there by hand.
+    /// No or translucent backdrop (Floating picture, or background opacity below 100 %): the desktop
+    /// shows through, so the window must not count as covering a browser behind it (see `apply_transparent_style`).
+    fn transparent_mode(&self) -> bool {
+        self.s.window_mode == settings::WindowMode::Floating || self.s.bg_opacity.clamp(0.3, 1.0) < 1.0
+    }
+
+    /// Gives the main window WS_EX_TRANSPARENT in the transparent modes and takes it away when the
+    /// backdrop is opaque: Chromium ignores such a window when it decides that a video behind it is
+    /// fully covered (and would stop painting it). Called every frame: winit rewrites the whole
+    /// ex-style whenever one of its window flags changes (maximize, always on top, ...), which wipes
+    /// the bit, so it is read back every frame (one cheap call) and put right again when it is missing.
+    fn apply_transparent_style(&mut self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        {
+            let hwnd = crate::winsys::main_hwnd();
+            if hwnd == 0 || self.screenshot.is_some() || self.installer_mode {
+                return;
+            }
+            let transparent = self.transparent_mode();
+            if let Some((old, new)) = crate::winsys::apply_main_ex_style(hwnd, transparent) {
+                self.ex_fixes += 1;
+                let drag = self.drag.is_some() || ctx.input(|i| i.pointer.any_down());
+                if drag && !std::mem::replace(&mut self.ex_fix_drag_logged, true) {
+                    append_window_diagnostics(&format!(
+                        "{} [exfix during drag] exstyle {old:#x} -> {new:#x} transparent {transparent} exfix {}",
+                        chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+                        self.ex_fixes
+                    ));
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = ctx;
+    }
+
+    /// Makes sure a maximized window's client area is exactly the monitor's work area and agrees
+    /// with the interface's own rectangle; if not it is placed there by hand (the target comes from
+    /// the work area only, so a second pass finds nothing to do).
     /// Returns true when it moved the window. Writes `window-diagnostics.txt` on a
     /// correction and (with `log`) once when the placement has settled.
     #[cfg(windows)]
@@ -302,10 +353,7 @@ impl App {
         let (ppp, inner) = ctx.input(|i| (i.pixels_per_point(), i.viewport().inner_rect));
         let einner = inner.map(|r| IRect { l: (r.min.x * ppp).round() as i32, t: (r.min.y * ppp).round() as i32, r: (r.max.x * ppp).round() as i32, b: (r.max.y * ppp).round() as i32 });
         let want_max = self.maximized && !self.fullscreen;
-        // Floating picture or a translucent backdrop: the desktop shows through, so a browser behind
-        // must keep painting its video; it does only if our window leaves a sliver of it uncovered.
-        let transparent = self.s.window_mode == settings::WindowMode::Floating || self.s.bg_opacity.clamp(0.3, 1.0) < 1.0;
-        let plan = crate::winsys::plan_window_fix(g.window, g.client, g.work, einner, want_max, transparent);
+        let plan = crate::winsys::plan_window_fix(g.window, g.client, g.work, einner, want_max);
         // winit keeps WS_CAPTION on undecorated windows (it hides the caption in WM_NCCALCSIZE).
         // The photo's strip is as tall as the system caption (23 px at 100 %), so on a maximized
         // window the caption bits are removed too, even when the rectangles look right.
@@ -318,9 +366,13 @@ impl App {
         let mut placed = false;
         if let Some(r) = rect {
             // At most 8 corrections per run: a window that cannot be fixed must not be fought forever.
-            let mut s = WIN_SYNC.lock().unwrap();
-            if s.placed < 8 {
-                s.placed += 1;
+            let go = {
+                let mut s = WIN_SYNC.lock().unwrap();
+                let ok = s.placed < 8;
+                s.placed += ok as u32;
+                ok
+            };
+            if go {
                 placed = crate::winsys::place_window(hwnd, r, caption);
             }
         }
@@ -329,9 +381,10 @@ impl App {
             let rc = |r: IRect| format!("{},{} {}x{}", r.l, r.t, r.r - r.l, r.b - r.t);
             let after = crate::winsys::window_geom(hwnd).filter(|_| placed).map(|a| format!(" -> client {} window {}", rc(a.client), rc(a.window))).unwrap_or_default();
             let line = format!(
-                "{} [{why}] maximized={} fullscreen={} window {} client {} (origin {},{}) monitor {} work {} dpi {} style {:#x} egui inner {} ppp {:.3} fix {plan:?} strip_caption {caption} transparent {transparent}{after}",
+                "{} [{why}] maximized={} (os {os_max}, zoomed {}) fullscreen={} window {} client {} (origin {},{}) monitor {} work {} dpi {} style {:#x} exstyle {:#x} egui inner {} ppp {:.3} fix {plan:?} strip_caption {caption} transparent {} exfix {}{after}",
                 chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
                 self.maximized,
+                g.zoomed,
                 self.fullscreen,
                 rc(g.window),
                 rc(g.client),
@@ -341,8 +394,12 @@ impl App {
                 rc(g.work),
                 g.dpi,
                 g.style,
+                g.ex_style,
                 einner.map(rc).unwrap_or_else(|| "?".into()),
-                ppp
+                ppp,
+                self.transparent_mode(),
+                self.ex_fixes,
+                os_max = g.style & 0x0100_0000 != 0, // WS_MAXIMIZE
             );
             append_window_diagnostics(&line);
         }
@@ -618,7 +675,7 @@ impl App {
         self.batch.poll();
         self.refresh_texture(&ctx);
 
-        let (fs, max, close_req, moved) = ctx.input(|i| {
+        let (fs, os_max, close_req, moved) = ctx.input(|i| {
             let v = i.viewport();
             (v.fullscreen.unwrap_or(false), v.maximized.unwrap_or(false), v.close_requested(), i.pointer.delta() != Vec2::ZERO || !i.events.is_empty())
         });
@@ -626,8 +683,8 @@ impl App {
             self.fullscreen = fs;
             self.pending_fit = self.view.fit;
         }
-        if max != self.maximized {
-            self.maximized = max;
+        if os_max != self.maximized {
+            self.maximized = os_max;
             self.pending_fit = self.view.fit;
             start_window_sync(false);
         }
@@ -645,8 +702,11 @@ impl App {
                 self.clear_autosave();
             }
         }
+        self.apply_transparent_style(&ctx);
         if self.always_on_top_applied != Some(self.s.always_on_top) && self.screenshot.is_none() {
             self.always_on_top_applied = Some(self.s.always_on_top);
+            // winit rewrites the ex-style when it applies this: look again soon, whatever else wakes the interface.
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
             ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if self.s.always_on_top {
                 egui::WindowLevel::AlwaysOnTop
             } else {

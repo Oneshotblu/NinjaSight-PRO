@@ -41,6 +41,8 @@ pub struct ShotUi {
     pub restore_visible: bool,
     /// Settings: waiting for the keys of the new system-wide shortcut.
     pub recording_hotkey: bool,
+    /// Settings: waiting for the keys of the new burst-mode shortcut.
+    pub recording_burst_hotkey: bool,
     /// Window position before covering all monitors for the area selection.
     pub saved_geom: Option<(Option<Rect>, bool, bool)>,
     /// `--shot` mode from the desktop right-click menu, started after the first frames.
@@ -55,7 +57,7 @@ pub struct ShotUi {
 
 impl Default for ShotUi {
     fn default() -> Self {
-        Self { menu_open: false, stage: Stage::Idle, counter: 1, restore_visible: false, recording_hotkey: false, saved_geom: None, launch: None, exit_when_done: false, pending_tmp: None, exit_after_save_as: false }
+        Self { menu_open: false, stage: Stage::Idle, counter: 1, restore_visible: false, recording_hotkey: false, recording_burst_hotkey: false, saved_geom: None, launch: None, exit_when_done: false, pending_tmp: None, exit_after_save_as: false }
     }
 }
 
@@ -323,6 +325,8 @@ fn restore_window(app: &mut App, ctx: &egui::Context) {
 fn menu(app: &mut App, ctx: &egui::Context) {
     let mut open = app.shot.menu_open;
     let mut choice: Option<CaptureMode> = None;
+    let mut burst = false;
+    let burst_keys = app.s.shot.burst.enabled.then(|| app.s.shot.burst.hotkey.clone());
     let mons = app.monitors.clone();
     egui::Window::new(tr("Screenshot")).order(egui::Order::Foreground)
         .id(Id::unique("shot-menu"))
@@ -349,6 +353,10 @@ fn menu(app: &mut App, ctx: &egui::Context) {
             if ui.add(egui::Button::new(egui::RichText::new("Select an area…").strong()).fill(icons::ACCENT).min_size(vec2(w, 32.0))).clicked() {
                 choice = Some(CaptureMode::Area);
             }
+            if let Some(keys) = &burst_keys {
+                let tip = format!("Choose an area; the screen stays live and every click inside it saves a picture. Click again (or {keys}, Esc) to stop.");
+                burst = ui.add(egui::Button::new("Burst screenshot…").min_size(vec2(w, 32.0))).on_hover_text(tip).clicked();
+            }
             ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(format!(
@@ -366,6 +374,13 @@ fn menu(app: &mut App, ctx: &egui::Context) {
     app.shot.menu_open = open;
     if let Some(m) = choice {
         start(app, ctx, m);
+    }
+    if burst {
+        // Own process; started again while it runs, it stops the running one.
+        app.shot.menu_open = false;
+        if !app.ui_test {
+            crate::shotnative::spawn_capture("burst");
+        }
     }
 }
 

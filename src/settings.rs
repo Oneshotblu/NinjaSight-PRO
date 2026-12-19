@@ -175,11 +175,42 @@ pub struct ShotSettings {
     pub hdr_fix: bool,
     /// Strength of that correction (0..100, 50 = standard).
     pub hdr_strength: f32,
+    /// Burst mode: a live area, one picture per click.
+    pub burst: BurstSettings,
 }
 
 impl Default for ShotSettings {
     fn default() -> Self {
-        Self { folder: None, pattern: "Screenshot {date} {time}".into(), png: true, quality: 92, hotkey: "Ctrl+Shift+X".into(), hide_window: false, delay_ms: 350, auto_clipboard: false, always_ready: true, hdr_fix: false, hdr_strength: 50.0 }
+        Self { folder: None, pattern: "Screenshot {date} {time}".into(), png: true, quality: 92, hotkey: "Ctrl+Shift+X".into(), hide_window: false, delay_ms: 350, auto_clipboard: false, always_ready: true, hdr_fix: false, hdr_strength: 50.0, burst: BurstSettings::default() }
+    }
+}
+
+impl ShotSettings {
+    /// Where burst pictures go: the burst folder, or the screenshot folder when it is empty.
+    pub fn burst_folder(&self) -> PathBuf {
+        self.burst.folder.clone().filter(|p| !p.as_os_str().is_empty()).or_else(|| self.folder.clone()).unwrap_or_else(crate::screenshot::default_folder)
+    }
+
+    /// The burst shortcut to register (None while burst mode is off or the keys are not valid).
+    pub fn burst_hotkey(&self) -> Option<crate::winsys::Hotkey> {
+        if self.burst.enabled { crate::winsys::Hotkey::parse(&self.burst.hotkey) } else { None }
+    }
+}
+
+/// Burst screenshot mode (off by default).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct BurstSettings {
+    pub enabled: bool,
+    /// None = the screenshot folder.
+    pub folder: Option<PathBuf>,
+    /// System-wide shortcut that starts / stops it.
+    pub hotkey: String,
+}
+
+impl Default for BurstSettings {
+    fn default() -> Self {
+        Self { enabled: false, folder: None, hotkey: "Ctrl+Shift+B".into() }
     }
 }
 

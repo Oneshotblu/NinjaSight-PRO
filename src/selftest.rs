@@ -971,6 +971,68 @@ pub fn run(dir: &Path) -> i32 {
         crate::winsys::set_hotkey(None);
     }
 
+    // Burst screenshot mode: names, frame, click test and settings.
+    {
+        use crate::burst::{FRAME, burst_path, frame_rect, in_area, in_frame};
+        use crate::settings::{BurstSettings, ShotSettings};
+        use std::path::PathBuf;
+        let dir = Path::new("C:/shots");
+        let none = |_: &Path| false;
+        let (p1, n1) = burst_path(dir, "Burst 2026-12-19 10-00-00", "png", 1, &none);
+        let (p2, n2) = burst_path(dir, "Burst 2026-12-19 10-00-00", "png", n1 + 1, &none);
+        t.check("burst names are sequential (001, 002)", p1.file_name().unwrap() == "Burst 2026-12-19 10-00-00 001.png" && p2.file_name().unwrap() == "Burst 2026-12-19 10-00-00 002.png" && n2 == 2, format!("{p1:?} {p2:?}"));
+        let taken = |p: &Path| matches!(p.file_name().and_then(|n| n.to_str()), Some("Burst x 001.jpg" | "Burst x 002.jpg"));
+        let (p3, n3) = burst_path(dir, "Burst x", "jpg", 1, &taken);
+        t.check("burst names skip files that already exist", p3.file_name().unwrap() == "Burst x 003.jpg" && n3 == 3, format!("{p3:?}"));
+        t.check("burst number 1000 keeps counting", burst_path(dir, "B", "png", 1000, &none).0.file_name().unwrap() == "B 1000.png", String::new());
+        let area = (100, 200, 500, 400);
+        let outer = frame_rect(area, FRAME);
+        t.check(
+            "burst frame lies outside the area",
+            outer.0 == area.0 - FRAME && outer.1 == area.1 - FRAME && outer.2 == area.2 + FRAME && outer.3 == area.3 + FRAME && FRAME > 0,
+            format!("{outer:?}"),
+        );
+        let mut inner_hits = 0;
+        for x in area.0 - 5..area.2 + 5 {
+            for y in area.1 - 5..area.3 + 5 {
+                if in_frame(area, FRAME, (x, y)) && in_area(area, (x, y)) {
+                    inner_hits += 1;
+                }
+            }
+        }
+        t.check(
+            "burst frame never covers a pixel of the area",
+            inner_hits == 0 && in_frame(area, FRAME, (area.0 - 1, area.1 - 1)) && in_frame(area, FRAME, (area.2, area.3 - 1)) && !in_frame(area, FRAME, (area.0, area.1)) && !in_frame(area, FRAME, (area.2 + FRAME, area.1)),
+            format!("{inner_hits}"),
+        );
+        t.check(
+            "burst click test: inside the area only (right and bottom edges excluded)",
+            in_area(area, (100, 200)) && in_area(area, (499, 399)) && !in_area(area, (500, 300)) && !in_area(area, (300, 400)) && !in_area(area, (99, 300)) && !in_area(area, (300, 199)),
+            String::new(),
+        );
+        let d = BurstSettings::default();
+        t.check("burst settings default: off, no own folder, Ctrl+Shift+B", !d.enabled && d.folder.is_none() && d.hotkey == "Ctrl+Shift+B" && crate::winsys::Hotkey::parse(&d.hotkey).is_some(), format!("{d:?}"));
+        let mut s = ShotSettings::default();
+        t.check("burst shortcut is not registered while burst mode is off", s.burst_hotkey().is_none(), String::new());
+        s.burst.enabled = true;
+        t.check("burst shortcut is registered once it is on", s.burst_hotkey().is_some(), String::new());
+        t.check("burst folder: empty means the screenshot folder", s.burst_folder() == crate::screenshot::default_folder(), format!("{:?}", s.burst_folder()));
+        s.folder = Some(PathBuf::from("D:/pics"));
+        t.check("burst folder follows the screenshot folder", s.burst_folder() == PathBuf::from("D:/pics"), String::new());
+        s.burst.folder = Some(PathBuf::new());
+        t.check("burst folder: an empty path counts as empty", s.burst_folder() == PathBuf::from("D:/pics"), String::new());
+        s.burst.folder = Some(PathBuf::from("E:/burst"));
+        t.check("burst folder: its own folder wins", s.burst_folder() == PathBuf::from("E:/burst"), String::new());
+        let old: ShotSettings = serde_json::from_str(r#"{"folder":"D:/old","pattern":"Shot","png":false,"quality":80,"hotkey":"F9"}"#).unwrap();
+        t.check(
+            "old settings without burst fields still load, with burst defaults",
+            old.hotkey == "F9" && !old.png && old.quality == 80 && old.burst == BurstSettings::default() && old.burst_folder() == PathBuf::from("D:/old"),
+            format!("{:?}", old.burst),
+        );
+        let round: ShotSettings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        t.check("burst settings survive saving and loading", round.burst == s.burst, String::new());
+    }
+
     // Spotlights: the rest of the picture is darkened once, however many areas there are.
     {
         use crate::annot::{Annotation, HighlightMode, P, R, Shape, Style};
@@ -1388,35 +1450,44 @@ pub fn run(dir: &Path) -> i32 {
 
     // Window placement: a maximized window whose client area is not on the work area is moved there.
     {
-        use crate::winsys::{plan_window_fix, IRect, WinFix};
+        use crate::winsys::{main_ex_fix, main_ex_style, plan_window_fix, IRect, WinFix};
         let r = |l, t, r, b| IRect { l, t, r, b };
         let work = r(0, 0, 1920, 1040);
-        let ok = plan_window_fix(r(-8, -8, 1928, 1048), work, work, Some(work), true, false);
+        let ok = plan_window_fix(r(-8, -8, 1928, 1048), work, work, Some(work), true);
         t.check("window placement: client on the work area needs no fix", ok == WinFix::Ok, format!("{ok:?}"));
         let low = r(0, 18, 1920, 1040);
-        let fix = plan_window_fix(low, low, work, Some(low), true, false);
+        let fix = plan_window_fix(low, low, work, Some(low), true);
         t.check("window placement: client 18 px below the work area top is moved to the work area", fix == WinFix::Place(work), format!("{fix:?}"));
-        let framed = plan_window_fix(r(-8, -8, 1928, 1048), r(0, 18, 1920, 1040), work, None, true, false);
+        let framed = plan_window_fix(r(-8, -8, 1928, 1048), r(0, 18, 1920, 1040), work, None, true);
         t.check("window placement: a window border is kept when correcting", framed == WinFix::Place(r(-8, -26, 1928, 1048)), format!("{framed:?}"));
-        let skew = plan_window_fix(work, work, work, Some(r(0, 18, 1920, 1040)), true, false);
+        let skew = plan_window_fix(work, work, work, Some(r(0, 18, 1920, 1040)), true);
         t.check("window placement: interface rectangle off by 18 px re-syncs", skew == WinFix::Resync(work), format!("{skew:?}"));
-        let near = plan_window_fix(work, r(1, 1, 1919, 1040), work, Some(r(0, 2, 1920, 1040)), true, false);
+        let near = plan_window_fix(work, r(1, 1, 1919, 1040), work, Some(r(0, 2, 1920, 1040)), true);
         t.check("window placement: 1-2 px rounding is tolerated", near == WinFix::Ok, format!("{near:?}"));
-        let floating = plan_window_fix(low, low, work, Some(low), false, false);
+        let floating = plan_window_fix(low, low, work, Some(low), false);
         t.check("window placement: a window that is not maximized is left alone", floating == WinFix::Ok, format!("{floating:?}"));
-        // Transparent modes: 1 px shorter at the bottom so a browser behind is never fully covered
-        // (it would stop painting its video); the client origin stays at the work-area top-left.
-        let short = r(0, 0, 1920, 1039);
-        let tr = plan_window_fix(work, work, work, Some(work), true, true);
-        t.check("window placement (transparent): a window covering the whole work area is shortened by 1 px", tr == WinFix::Place(short), format!("{tr:?}"));
-        let tr_ok = plan_window_fix(short, short, work, Some(short), true, true);
-        t.check("window placement (transparent): the shortened window is accepted", tr_ok == WinFix::Ok, format!("{tr_ok:?}"));
-        let tr_low = plan_window_fix(low, low, work, Some(low), true, true);
-        t.check("window placement (transparent): client origin still goes to the work-area top-left", tr_low == WinFix::Place(short), format!("{tr_low:?}"));
-        let tr_framed = plan_window_fix(r(-8, -8, 1928, 1048), work, work, None, true, true);
-        t.check("window placement (transparent): a window border is kept", tr_framed == WinFix::Place(r(-8, -8, 1928, 1047)), format!("{tr_framed:?}"));
-        let opaque_short = plan_window_fix(short, short, work, Some(short), true, false);
-        t.check("window placement (opaque): 1 px short is within the tolerance and left alone", opaque_short == WinFix::Ok, format!("{opaque_short:?}"));
+        // The numbers from window-diagnostics.txt of the PC where the video froze (5120x1440, work area 5120x1400):
+        // the target comes from the work area only, so a drifted window goes to it and the result needs no second pass.
+        let wk = r(0, 0, 5120, 1400);
+        let real = plan_window_fix(r(-9, -9, 5129, 1409), wk, wk, Some(wk), true);
+        t.check("window placement: real maximized window (client = work area) needs no fix", real == WinFix::Ok, format!("{real:?}"));
+        let short = r(0, 0, 5120, 1396);
+        let drift = plan_window_fix(r(-9, -9, 5129, 1405), short, wk, Some(short), true);
+        t.check("window placement: a drifted window goes back to the work area (border kept)", drift == WinFix::Place(r(-9, -9, 5129, 1409)), format!("{drift:?}"));
+        // Transparent modes: WS_EX_TRANSPARENT (0x20) on, nothing else touched; opaque: off again; never WS_EX_LAYERED (0x80000).
+        let cur = 0x0004_0100; // WS_EX_APPWINDOW | WS_EX_WINDOWEDGE
+        let on = main_ex_style(cur, true);
+        let off = main_ex_style(on, false);
+        t.check("main window ex-style: transparent adds only WS_EX_TRANSPARENT", on == cur | 0x20 && on & 0x0008_0000 == 0, format!("{on:#x}"));
+        t.check("main window ex-style: opaque removes it again, other bits kept", off == cur && main_ex_style(on, true) == on, format!("{off:#x}"));
+        // Re-application: winit rewrites the whole ex-style (0x40110 in window-diagnostics.txt) and the bit is gone.
+        let wiped = 0x0004_0110;
+        t.check("ex-style fix: bit missing in a transparent mode is added back", main_ex_fix(wiped, true) == Some(wiped | 0x20), format!("{:?}", main_ex_fix(wiped, true)));
+        t.check("ex-style fix: bit present in a transparent mode needs nothing", main_ex_fix(wiped | 0x20, true).is_none(), String::new());
+        t.check("ex-style fix: opaque mode removes a leftover bit once, then nothing", main_ex_fix(wiped | 0x20, false) == Some(wiped) && main_ex_fix(wiped, false).is_none(), String::new());
+        let pass = wiped | 0x20 | 0x0008_0000; // winit's own LAYERED | TRANSPARENT click-through
+        t.check("ex-style fix: winit's LAYERED|TRANSPARENT state is left alone in both modes", main_ex_fix(pass, true).is_none() && main_ex_fix(pass, false).is_none(), String::new());
+        t.check("ex-style fix: a layered window without the bit does not get it (clicks would fall through)", main_ex_fix(wiped | 0x0008_0000, true).is_none(), String::new());
     }
 
     // 1.3.2: folder order and annotations defaults, and the one-time settings migration.

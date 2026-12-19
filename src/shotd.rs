@@ -26,6 +26,7 @@ pub fn run() -> i32 {
     let exe = std::env::current_exe().unwrap_or_default();
     let mut hotkey_text = s.shot.hotkey.clone();
     let rx = winsys::start_hotkey_thread_opt(Hotkey::parse(&hotkey_text), None);
+    winsys::set_burst_hotkey(s.shot.burst_hotkey());
     let mut ticks = 0u32;
     loop {
         match rx.recv_timeout(Duration::from_millis(250)) {
@@ -51,6 +52,7 @@ pub fn run() -> i32 {
             if !s.shot.always_ready {
                 return 0;
             }
+            winsys::set_burst_hotkey(s.shot.burst_hotkey());
             if s.shot.hotkey != hotkey_text {
                 hotkey_text = s.shot.hotkey.clone();
                 winsys::set_hotkey(Hotkey::parse(&hotkey_text));

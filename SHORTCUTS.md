@@ -22,6 +22,10 @@ All shortcuts can be changed in Settings › Shortcuts.
 | Ctrl+Shift+P | Print |
 | Ctrl+F | Find duplicates |
 | Ctrl+Shift+X | Screenshot (also system-wide) |
+| Ctrl+Shift+B | Burst screenshot: start / stop (system-wide; only when switched on in Settings › Screenshot › Burst mode) |
+| Burst mode: left drag, right drag, middle drag, Shift | Choose the area exactly as for a screenshot (free, ratios, paper sizes, square) |
+| Burst mode: left click inside the area | Save a picture of the area; clicks outside go to other programs |
+| Burst mode: Esc / Stop / the shortcut again | End burst mode ("Change area" in its bar chooses another area) |
 | Thumbnail strip: right-click › Spherical view 360° / 180° | Look around inside a panorama or VR180 photo (offered for pictures labelled 180° / 360°) |
 | Spherical view: left drag | Look in every direction |
 | Spherical view: wheel, + / − , 0, Esc | Zoom (field of view), reset, back to the normal view |

@@ -698,6 +698,50 @@ fn screenshot_tab(app: &mut App, ui: &mut egui::Ui) {
         let valid = crate::winsys::Hotkey::parse(&app.s.shot.hotkey).is_some();
         ui.label(egui::RichText::new(if valid { "Works even when NinjaSight Pro is in the background. Combine Ctrl, Alt, Shift and Win with a key, or use PrintScreen / F1–F24." } else { "This shortcut is not valid." }).size(12.0).color(if valid { pal.text_dim } else { Color32::from_rgb(235, 110, 90) }));
         ui.end_row();
+        ui.label("Burst mode");
+        ui.vertical(|ui| {
+            ui.checkbox(&mut app.s.shot.burst.enabled, "Burst screenshot: every click inside a chosen area saves a picture")
+                .on_hover_text("Choose an area the same way as a screenshot; the screen is not frozen, so a video keeps playing. A thin frame marks the area (outside it, so it is not in the pictures); each left click inside saves the area. Clicks outside go to the other programs as usual.");
+            ui.label(egui::RichText::new("Start / stop it with the shortcut below or from the camera menu; Esc or Stop ends it. Clicks inside the area are taken by burst mode.").size(12.0).color(pal.text_dim));
+        });
+        ui.end_row();
+        ui.label("Burst shortcut");
+        ui.add_enabled_ui(app.s.shot.burst.enabled, |ui| {
+            ui.horizontal(|ui| {
+                if app.shot.recording_burst_hotkey {
+                    ui.label(egui::RichText::new("Press the keys together… Esc cancels").color(icons::ACCENT));
+                } else {
+                    ui.add(egui::TextEdit::singleline(&mut app.s.shot.burst.hotkey).desired_width(150.0));
+                    if ui.button("Record").on_hover_text("Click, then press the key combination").clicked() {
+                        app.shot.recording_burst_hotkey = true;
+                    }
+                    if ui.small_button("Default").clicked() {
+                        app.s.shot.burst.hotkey = crate::settings::BurstSettings::default().hotkey;
+                    }
+                    if crate::winsys::Hotkey::parse(&app.s.shot.burst.hotkey).is_none() {
+                        ui.label(egui::RichText::new("This shortcut is not valid.").size(12.0).color(Color32::from_rgb(235, 110, 90)));
+                    }
+                }
+            });
+        });
+        ui.end_row();
+        ui.label("Burst folder");
+        ui.add_enabled_ui(app.s.shot.burst.enabled, |ui| {
+            ui.horizontal(|ui| {
+                let f = app.s.shot.burst_folder();
+                ui.label(egui::RichText::new(f.display().to_string()).weak());
+                if app.s.shot.burst.folder.is_none() {
+                    ui.label(egui::RichText::new("(same as the screenshot folder)").size(11.5).weak());
+                }
+                if ui.small_button("Choose…").clicked() {
+                    app.pick_folder("Folder for burst screenshots", Some(f.clone()).filter(|d| d.is_dir()), |a, _, p| a.s.shot.burst.folder = Some(p));
+                }
+                if app.s.shot.burst.folder.is_some() && ui.small_button("Default").clicked() {
+                    app.s.shot.burst.folder = None;
+                }
+            });
+        });
+        ui.end_row();
         ui.label("Screenshot folder");
         ui.horizontal(|ui| {
             let f = app.s.shot.folder.clone().unwrap_or_else(crate::screenshot::default_folder);

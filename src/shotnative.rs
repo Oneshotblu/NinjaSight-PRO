@@ -8,6 +8,9 @@
 //! and Quick Share.
 
 pub fn run(mode: &str) -> i32 {
+    if mode == "burst" {
+        return crate::burst::run();
+    }
     #[cfg(windows)]
     {
         imp::run(mode)

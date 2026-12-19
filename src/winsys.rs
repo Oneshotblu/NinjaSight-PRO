@@ -385,10 +385,17 @@ mod imp {
                 if let Some(p) = PENDING_HOTKEY.lock().unwrap().take() {
                     apply(Some(p), &mut wanted, &mut current);
                 }
+                // Burst shortcut (id 2): follows `BURST_WANT`, held only while this thread holds the normal one.
+                let mut wanted_b: Option<Hotkey> = None;
+                let mut current_b: Option<Hotkey> = None;
                 // A minimised program does not repaint, so this thread retries by itself (WM_TIMER).
                 SetTimer(std::ptr::null_mut(), 0, 1000, None);
                 while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                     match msg.message {
+                        WM_HOTKEY if msg.wParam == 2 => {
+                            // Starts burst mode, or stops it when it is already running.
+                            crate::shotnative::spawn_capture("burst");
+                        }
                         WM_HOTKEY => {
                             let _ = tx.send(());
                             if let Some(c) = &ctx {
@@ -402,6 +409,18 @@ mod imp {
                         WM_TIMER => {
                             if wanted.is_some() && current.is_none() {
                                 apply(wanted, &mut wanted, &mut current);
+                            }
+                            let want_b = *BURST_WANT.lock().unwrap();
+                            if want_b != wanted_b || (current.is_none() && current_b.is_some()) {
+                                if current_b.take().is_some() {
+                                    UnregisterHotKey(std::ptr::null_mut(), 2);
+                                }
+                                wanted_b = want_b;
+                            }
+                            if let (Some(h), None, true) = (wanted_b, current_b, current.is_some()) {
+                                if RegisterHotKey(std::ptr::null_mut(), 2, mods_of(h), h.vk) != 0 {
+                                    current_b = Some(h);
+                                }
                             }
                         }
                         _ => {}
@@ -419,6 +438,13 @@ mod imp {
                 PostThreadMessageW(tid, WM_APP, 0, 0);
             }
         }
+    }
+
+    static BURST_WANT: Mutex<Option<Hotkey>> = Mutex::new(None);
+
+    /// Burst-mode shortcut wanted (None = off); the hotkey thread applies it within a second.
+    pub fn set_burst_hotkey(h: Option<Hotkey>) {
+        *BURST_WANT.lock().unwrap() = h;
     }
 }
 
@@ -456,6 +482,7 @@ mod imp {
         crossbeam_channel::unbounded().1
     }
     pub fn set_hotkey(_h: Option<Hotkey>) {}
+    pub fn set_burst_hotkey(_h: Option<Hotkey>) {}
     pub fn hotkey_registered() -> bool {
         false
     }
@@ -574,7 +601,7 @@ pub fn terminate(pids: &[u32]) -> usize {
 pub use imp::{close_windows_of, other_instances, terminate};
 
 pub use imp::{
-    capture, create_signal, cursor_pos, hold_marker, hotkey_registered, is_elevated, marker_exists, monitors, raise_signal, run_elevated, run_elevated_wait, set_hotkey, shell_open,
+    capture, create_signal, cursor_pos, hold_marker, hotkey_registered, is_elevated, marker_exists, monitors, raise_signal, run_elevated, run_elevated_wait, set_burst_hotkey, set_hotkey, shell_open,
     signal_raised, start_hotkey_thread, start_hotkey_thread_opt, take_marker, virtual_screen,
 };
 
@@ -648,10 +675,6 @@ pub struct IRect {
     pub b: i32,
 }
 
-/// Pixels of the work area's bottom edge left uncovered in the transparent modes
-/// (physical pixels; Chromium treats a window it cannot see any pixel of as hidden).
-pub const TRANSPARENT_GAP: i32 = 1;
-
 /// What to do about the main window's placement (see `plan_window_fix`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WinFix {
@@ -663,30 +686,64 @@ pub enum WinFix {
     Resync(IRect),
 }
 
-/// Decides whether a maximized window really covers the monitor's work area, from
-/// rectangles only: `window` (GetWindowRect), `client` (client area in SCREEN
+/// Decides whether a (logically) maximized window really covers the monitor's work area,
+/// from rectangles only: `window` (GetWindowRect), `client` (client area in SCREEN
 /// coordinates), `work` (rcWork) and the interface's own idea of the client area
-/// (`egui_inner`, in pixels). A window that is not maximized is never corrected.
-/// `transparent` (no or translucent backdrop): the client area stops `TRANSPARENT_GAP`
-/// px above the work area's bottom edge, otherwise a browser behind it counts as fully
-/// covered and stops painting its video.
-pub fn plan_window_fix(window: IRect, client: IRect, work: IRect, egui_inner: Option<IRect>, maximized: bool, transparent: bool) -> WinFix {
+/// (`egui_inner`, in pixels). A window that is not meant to be maximized is never corrected.
+/// The target always comes from `work` (plus the window's own non-client border), never from
+/// the current window rectangle, so a second pass over the result is `Ok`.
+pub fn plan_window_fix(window: IRect, client: IRect, work: IRect, egui_inner: Option<IRect>, maximized: bool) -> WinFix {
     if !maximized {
         return WinFix::Ok;
     }
     let off = |a: IRect, b: IRect| (a.l - b.l).abs().max((a.t - b.t).abs()).max((a.r - b.r).abs()).max((a.b - b.b).abs());
-    // The client rectangle wanted: the work area, 1 px shorter at the bottom when transparent.
-    let want = IRect { b: work.b - if transparent { TRANSPARENT_GAP } else { 0 }, ..work };
-    // The window rectangle that leaves the client area exactly there
+    // The window rectangle that leaves the client area exactly on the work area
     // (keeps whatever non-client border the window has).
-    let target = IRect { l: want.l - (client.l - window.l), t: want.t - (client.t - window.t), r: want.r + (window.r - client.r), b: want.b + (window.b - client.b) };
-    // The 1 px tolerance alone would accept a client that still reaches the bottom edge.
-    if off(client, want) > 1 || (transparent && client.b >= work.b) {
+    let target = IRect { l: work.l - (client.l - window.l), t: work.t - (client.t - window.t), r: work.r + (window.r - client.r), b: work.b + (window.b - client.b) };
+    if off(client, work) > 1 {
         WinFix::Place(target)
     } else if egui_inner.map(|e| off(e, client) > 2).unwrap_or(false) {
         WinFix::Resync(target)
     } else {
         WinFix::Ok
+    }
+}
+
+/// WS_EX_TRANSPARENT: the window is not an occluder for a browser behind it (Chromium ignores it
+/// when it decides a video is fully covered), and mouse input still reaches a top-level window.
+pub const WS_EX_TRANSPARENT_BIT: u32 = 0x20;
+
+/// The extended style the main window should have: `WS_EX_TRANSPARENT` set while the backdrop is
+/// missing or translucent (`transparent`), cleared when it is opaque; every other bit untouched.
+pub fn main_ex_style(cur: u32, transparent: bool) -> u32 {
+    if transparent { cur | WS_EX_TRANSPARENT_BIT } else { cur & !WS_EX_TRANSPARENT_BIT }
+}
+
+/// The new extended style to write when `cur` is not what `main_ex_style` wants, else `None`.
+/// winit rewrites the whole GWL_EXSTYLE whenever one of its window flags changes (maximize, always on
+/// top, ...) and so wipes our bit; this is checked every frame. A window that has WS_EX_LAYERED is in
+/// winit's own click-through state (LAYERED | TRANSPARENT): left alone (adding TRANSPARENT to a layered window
+/// that winit did not make click-through would let clicks fall through).
+pub fn main_ex_fix(cur: u32, transparent: bool) -> Option<u32> {
+    if cur & 0x0008_0000 != 0 {
+        return None;
+    }
+    Some(main_ex_style(cur, transparent)).filter(|w| *w != cur)
+}
+
+/// Gives the window the extended style `main_ex_fix` wants (a cheap read when nothing is to be done).
+/// Returns the style before and after when it changed it. No WS_EX_LAYERED here.
+#[cfg(windows)]
+pub fn apply_main_ex_style(hwnd: isize, transparent: bool) -> Option<(u32, u32)> {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER};
+    let h = hwnd as HWND;
+    unsafe {
+        let cur = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
+        let want = main_ex_fix(cur, transparent)?;
+        SetWindowLongPtrW(h, GWL_EXSTYLE, want as isize);
+        SetWindowPos(h, std::ptr::null_mut(), 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        Some((cur, want))
     }
 }
 
@@ -700,6 +757,9 @@ pub struct WinGeom {
     pub work: IRect,
     pub dpi: u32,
     pub style: u32,
+    pub ex_style: u32,
+    /// IsZoomed: Windows' own idea of "maximized".
+    pub zoomed: bool,
 }
 
 #[cfg(windows)]
@@ -707,7 +767,7 @@ pub fn window_geom(hwnd: isize) -> Option<WinGeom> {
     use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowLongPtrW, GetWindowRect, GWL_STYLE};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowLongPtrW, GetWindowRect, IsZoomed, GWL_EXSTYLE, GWL_STYLE};
     let h = hwnd as HWND;
     let zero = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     let (mut w, mut c, mut o) = (zero, zero, POINT { x: 0, y: 0 });
@@ -727,6 +787,8 @@ pub fn window_geom(hwnd: isize) -> Option<WinGeom> {
             work: r(mi.rcWork),
             dpi: GetDpiForWindow(h),
             style: GetWindowLongPtrW(h, GWL_STYLE) as u32,
+            ex_style: GetWindowLongPtrW(h, GWL_EXSTYLE) as u32,
+            zoomed: IsZoomed(h) != 0,
         })
     }
 }

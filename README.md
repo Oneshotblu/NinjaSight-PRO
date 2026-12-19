@@ -82,6 +82,7 @@ The setup starts on *All users* when this account is an administrator, and on *O
 - The area can still be moved, resized, nudged and kept at its ratio after it is drawn.
 - Action bar right below the area: save in the chosen folder, save as, copy, open in Edit, Quick Share.
 - Also on the desktop and folder right-click menus.
+- **Burst mode** (off by default, Settings › Screenshot › Burst mode; Ctrl+Shift+B or the camera menu): choose an area as above, but on the live screen, so a video keeps playing. A thin frame marks the area (outside it, so it is never in the pictures) and a small bar shows the shot counter, with *Change area* and *Stop*. Every left click inside the area saves a picture of it in the burst folder (default: the screenshot folder) as `Burst <date> <time> 001.png`, 002… Clicks inside the area are taken by burst mode; clicks outside go to the other programs. Esc, Stop or the shortcut again ends it.
 
 ### Find duplicates
 - Folder scan on the left, duplicate groups on the right, comparison grid in the middle (2 to 16 pictures at once).
@@ -168,6 +169,7 @@ The application icon (`assets/icon.ico`) is embedded at compile time by `build.r
 | `render`, `fonts` | one renderer for screen and export, Windows fonts |
 | `batch`, `batch_ui` | batch resize engine and its window |
 | `screenshot`, `shotnative` | capture overlay, the system-wide shortcut and the background helper |
+| `burst` | burst screenshot mode (live area, one picture per click) |
 | `duplicates`, `dup_ui` | duplicate scan and the comparison grid |
 | `print`, `pdf` | print preview and the PDF writer |
 | `project`, `doc` | the `.pvp` container, safe saving and undo history |

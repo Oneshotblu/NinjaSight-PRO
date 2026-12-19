@@ -11,6 +11,7 @@ mod app_frame;
 mod batch;
 mod batch_ui;
 mod browser;
+mod burst;
 mod canvas;
 mod chrome;
 mod dialogs;
