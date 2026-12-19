@@ -176,6 +176,7 @@ pub const TAB_SHORTCUTS: usize = 4;
 pub const TAB_INTEGRATION: usize = 5;
 pub const TAB_SCREENSHOT: usize = 6;
 pub const TAB_COLLAGE: usize = 7;
+pub const TAB_UPDATES: usize = 8;
 
 fn collage_tab(app: &mut App, ui: &mut egui::Ui) {
     let mut pick_folder = false;
@@ -249,7 +250,7 @@ pub fn settings_window(app: &mut App, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.horizontal_wrapped(|ui| {
                 let t = &mut app.settings_tab;
-                // General → Viewer → Screenshot → Annotation → Collage → Resizer → Shortcuts → Windows integration.
+                // General → Viewer → Screenshot → Annotation → Collage → Resizer → Shortcuts → Windows integration → Updates.
                 tab_button(ui, t, TAB_GENERAL, "General");
                 tab_button(ui, t, TAB_VIEWER, "Viewer");
                 tab_button(ui, t, TAB_SCREENSHOT, "Screenshot");
@@ -258,6 +259,7 @@ pub fn settings_window(app: &mut App, ctx: &egui::Context) {
                 tab_button(ui, t, TAB_RESIZER, "Resizer");
                 tab_button(ui, t, TAB_SHORTCUTS, "Shortcuts");
                 tab_button(ui, t, TAB_INTEGRATION, "Windows integration");
+                tab_button(ui, t, TAB_UPDATES, "Updates");
             });
             ui.separator();
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match app.settings_tab {
@@ -268,6 +270,7 @@ pub fn settings_window(app: &mut App, ctx: &egui::Context) {
                 TAB_SHORTCUTS => shortcuts_tab(app, ui),
                 TAB_SCREENSHOT => screenshot_tab(app, ui),
                 TAB_COLLAGE => collage_tab(app, ui),
+                TAB_UPDATES => updates_tab(app, ui, ctx),
                 _ => integration_tab(app, ui),
             });
         });
@@ -536,7 +539,6 @@ fn general_tab(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let mut theme_changed = false;
     let mut lang_changed = false;
     let mut thumb_pruned = false;
-    let update_status = crate::updates::status_text(app);
     {
         let s = &mut app.s;
         egui::Grid::new("gen-grid").num_columns(2).spacing([14.0, 8.0]).show(ui, |ui| {
@@ -580,17 +582,6 @@ fn general_tab(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             ui.end_row();
             ui.label("Start screen");
             ui.checkbox(&mut s.show_recent_projects, "Show the last 5 projects");
-            ui.end_row();
-            ui.label("Updates");
-            ui.vertical(|ui| {
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut s.check_updates, "Check for updates on GitHub (at start and every 12 hours)");
-                    if ui.button("Check now").clicked() {
-                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("update-check-now"), true));
-                    }
-                });
-                ui.label(egui::RichText::new(&update_status).size(12.0).weak());
-            });
             ui.end_row();
             ui.label("Small screens");
             ui.checkbox(&mut s.compact_auto, "Shrink the interface automatically on low resolutions (e.g. 1366 × 768)");
@@ -1361,6 +1352,43 @@ pub fn help_window(app: &mut App, ctx: &egui::Context) {
     app.show_help = open;
 }
 
+/// Settings › Updates: installed version, automatic check, last check and
+/// "Check for updates now" (forced, off the UI thread).
+fn updates_tab(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
+    ui.label(egui::RichText::new("Installed version").font(icons::semibold(16.0)));
+    ui.label(egui::RichText::new(format!("Installed version: {}", env!("CARGO_PKG_VERSION"))).strong());
+    ui.label(
+        egui::RichText::new(if settings::is_portable() {
+            "Portable copy (settings stored next to the program)"
+        } else {
+            "Installed copy (settings stored in your user profile)"
+        })
+        .size(12.0)
+        .weak(),
+    );
+    ui.add_space(8.0);
+    ui.checkbox(&mut app.s.check_updates, "Check for updates on GitHub (at start and every 12 hours)");
+    ui.add_space(6.0);
+    crate::updates::about_notice(app, ui);
+    ui.add_space(8.0);
+    let checking = matches!(app.update.shared.lock().unwrap().status, crate::updates::Status::Checking);
+    ui.horizontal(|ui| {
+        if ui.add_enabled(!checking, egui::Button::new(egui::RichText::new("Check for updates now").strong())).clicked() {
+            crate::updates::check_now_manual(app, ctx);
+        }
+        if checking {
+            ui.spinner();
+            ui.label(egui::RichText::new("Checking for updates…").weak());
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    });
+    ui.label(
+        egui::RichText::new("Looks for a newer version on GitHub at once, ignoring the 12-hour interval; the update window opens if one is found, and the installer is only downloaded and run if you ask there.")
+            .size(11.5)
+            .weak(),
+    );
+}
+
 pub fn about_window(app: &mut App, ctx: &egui::Context) {
     let mut open = app.show_about;
     egui::Window::new("About NinjaSight Pro").order(egui::Order::Foreground)
@@ -1375,7 +1403,7 @@ pub fn about_window(app: &mut App, ctx: &egui::Context) {
             ui.label("Photo viewer, annotation editor and batch image resizer.");
             ui.label("Works completely offline: no accounts, no cloud, no telemetry.");
             ui.add_space(6.0);
-            crate::updates::about_notice(app, ui);
+            ui.label(egui::RichText::new("Updates, installed version and check for updates: Settings › Updates.").weak());
             ui.add_space(6.0);
             ui.label(egui::RichText::new("Developed privately by Oneshotblu with A.I. tools, not for profit.").strong());
             ui.add_space(6.0);

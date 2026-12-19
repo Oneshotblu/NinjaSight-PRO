@@ -1,4 +1,4 @@
-//! Updates: when allowed (Settings › General › Check for updates), the newest
+//! Updates: when allowed (Settings › Updates › Check for updates), the newest
 //! release of the project on GitHub is read once at start and every 12 hours.
 //! A newer version shows a red button in the window controls; it downloads the
 //! installer into the Downloads folder and starts it on request. Only the public
@@ -59,9 +59,22 @@ pub struct UpdateUi {
     pub shared: Arc<Mutex<Shared>>,
     /// The update window is open.
     pub open: bool,
+    /// A manual check is running: open the update window when a newer version is found.
+    forced_wait: bool,
     /// When the next automatic check is due (app clock, seconds).
     next_check: f64,
     started: bool,
+}
+
+/// The version shown on the start screen and in Settings › Updates.
+pub fn version_label() -> String {
+    format!("Version {}", env!("CARGO_PKG_VERSION"))
+}
+
+/// Whether a check is due. A manual check ("Check for updates now") always is:
+/// it ignores the 12-hour interval and any skipped version.
+pub fn should_check(now: f64, next_check: f64, manual: bool) -> bool {
+    manual || now >= next_check
 }
 
 /// "1.2.7" from "NinjaSightPro-Setup-1.2.7.exe", "v1.2.7" or "1.2.7".
@@ -210,16 +223,34 @@ pub fn check_now(app: &mut App, ctx: &egui::Context) {
     });
 }
 
+/// "Check for updates now": a check at once, ignoring the interval; the update
+/// window opens by itself if a newer version is found.
+pub fn check_now_manual(app: &mut App, ctx: &egui::Context) {
+    app.update.started = true;
+    app.update.next_check = App::now(ctx) + 12.0 * 3600.0;
+    app.update.forced_wait = true;
+    check_now(app, ctx);
+}
+
 /// Every frame: the automatic checks.
 pub fn tick(app: &mut App, ctx: &egui::Context) {
+    // A manual check that has just finished with a newer version opens the update window.
+    let forced_done = app.update.forced_wait && {
+        let s = app.update.shared.lock().unwrap();
+        !matches!(s.status, Status::Checking)
+    };
+    if forced_done {
+        app.update.forced_wait = false;
+        if available(app).is_some() {
+            app.update.open = true;
+        }
+    }
     if (app.screenshot.is_some() && !test_mode()) || app.ui_test || app.installer_mode {
         return;
     }
     let now = App::now(ctx);
     if ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::unique("update-check-now"))).unwrap_or(false) {
-        app.update.started = true;
-        app.update.next_check = now + 12.0 * 3600.0;
-        check_now(app, ctx);
+        check_now_manual(app, ctx);
         return;
     }
     if !app.s.check_updates {
@@ -230,7 +261,7 @@ pub fn tick(app: &mut App, ctx: &egui::Context) {
         // A few seconds after start, so opening a picture is never slowed down.
         app.update.next_check = now + if test_mode() { 0.0 } else { 4.0 };
     }
-    if now >= app.update.next_check {
+    if should_check(now, app.update.next_check, false) {
         app.update.next_check = now + 12.0 * 3600.0;
         check_now(app, ctx);
     }
@@ -274,7 +305,7 @@ pub fn status_text(app: &App) -> String {
     let s = app.update.shared.lock().unwrap();
     let when = s.checked_at.map(|t| format!(" (checked {})", t.format("%Y-%m-%d %H:%M"))).unwrap_or_default();
     match &s.status {
-        Status::Unknown if !app.s.check_updates => "Checking for updates is switched off (Settings › General).".into(),
+        Status::Unknown if !app.s.check_updates => "Checking for updates is switched off (Settings › Updates).".into(),
         Status::Unknown => "Not checked yet.".into(),
         Status::Checking => "Checking for updates…".into(),
         Status::UpToDate { latest } => format!("Up to date: the newest published version is {latest}{when}."),
@@ -462,7 +493,7 @@ pub fn about_notice(app: &App, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         ui.label(
             egui::RichText::new(format!(
-                "Disclaimer: this copy is version {} and may not be the newest. When “Check for updates” is on (Settings › General), NinjaSight Pro reads the public list of releases at {REPO_URL} when it starts and every 12 hours; nothing about you, this computer or your pictures is sent, and everything else keeps working offline. Updates are only downloaded and installed when you press the red Update button. The software is provided as is, without warranty: keep copies of important pictures.",
+                "Disclaimer: this copy is version {} and may not be the newest. When “Check for updates” is on (Settings › Updates), NinjaSight Pro reads the public list of releases at {REPO_URL} when it starts and every 12 hours; nothing about you, this computer or your pictures is sent, and everything else keeps working offline. Updates are only downloaded and installed when you press the red Update button. The software is provided as is, without warranty: keep copies of important pictures.",
                 env!("CARGO_PKG_VERSION")
             ))
             .size(11.5)

@@ -2,6 +2,9 @@
 
 Version history of NinjaSight Pro, newest first; the setup and the update window read the "### New in X.Y.Z" sections below.
 
+### New in 1.3.5
+- **Version shown, check on demand:** the start screen shows the version in use, and Settings › Updates shows the installed version and the last check result, with a “Check for updates now” button that looks for a newer version at once (the installer is only downloaded and run if you ask).
+
 ### New in 1.3.4
 - **Fixed: a video behind the program froze** when NinjaSight Pro was open without background (transparent or Floating picture): the window now leaves the browser one pixel visible, so the browser keeps playing.
 - **Faster screenshots:** the shortcut starts the capture at once even when NinjaSight Pro is minimised or not in focus, and a second screenshot can be taken as soon as the first capture screen closes.

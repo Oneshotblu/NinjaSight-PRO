@@ -92,6 +92,8 @@ pub fn run(dir: &Path) -> i32 {
         let (parsed, cmp, short) = crate::updates::selftest_parse();
         t.check("update check reads the version from the installer name (tag Alba)", parsed, String::new());
         t.check("update check compares versions (1.2.10 > 1.2.9)", cmp && short, String::new());
+        t.check("version shown on the start screen and Settings is the package version", crate::updates::version_label() == format!("Version {}", env!("CARGO_PKG_VERSION")), crate::updates::version_label());
+        t.check("forced update check ignores the interval, automatic waits for it", crate::updates::should_check(0.0, 100.0, true) && !crate::updates::should_check(0.0, 100.0, false) && crate::updates::should_check(100.0, 100.0, false), String::new());
         // "What's new" of the setup: the README sections after the installed version.
         let new = crate::updates::whats_new_since("1.2.20");
         let vers: Vec<String> = new.iter().map(|(v, _)| v.clone()).collect();

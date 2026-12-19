@@ -1083,6 +1083,7 @@ pub fn welcome(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
         ui.add_space(10.0);
         ui.label(egui::RichText::new("NinjaSight Pro").font(icons::semibold(34.0)).color(pal.text));
         ui.label(egui::RichText::new("Open instantly · View naturally · Annotate precisely · Resize efficiently").size(15.0).color(pal.text_dim));
+        ui.label(egui::RichText::new(crate::updates::version_label()).size(12.0).color(pal.text_dim));
         ui.add_space(22.0);
         // Four tiles in centred rows (4 per row on wide windows, 2 on small screens).
         // Pictures are opened through the Image browser (no separate "Open image").
