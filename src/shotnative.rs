@@ -43,6 +43,16 @@ pub fn allow_foreground() {
     }
 }
 
+/// Marker held while the capture overlay is open: one capture at a time, in every process.
+pub const CAPTURE_MARKER: &str = "NinjaSightPro.Shot";
+
+/// Starts the direct capture (`--shot <arg>`) in its own process. No window, no UI frame
+/// and nothing to wait for: the shortcut thread, the helper and the menu all use this.
+pub fn spawn_capture(arg: &str) -> bool {
+    allow_foreground();
+    std::process::Command::new(crate::explorer::exe_path()).args(["--shot", arg]).spawn().is_ok()
+}
+
 const RATIOS: [(f32, &str); 12] = [
     (1.0, "1:1"),
     (3.0 / 2.0, "3:2"),
@@ -1301,6 +1311,8 @@ mod imp {
             if hwnd.is_null() {
                 return;
             }
+            // The next capture can start while this notice is still up: keep it out of that picture.
+            SetWindowDisplayAffinity(hwnd, 0x11); // WDA_EXCLUDEFROMCAPTURE
             let font = CreateFontW(-18, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
             SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
             let end = std::time::Instant::now() + std::time::Duration::from_millis(1800);
@@ -1324,10 +1336,12 @@ mod imp {
     }
 
     pub fn run(mode: &str) -> i32 {
-        // Only one capture at a time: pressing the keys again while one is open does nothing.
-        if !winsys::hold_marker("NinjaSightPro.Shot") {
+        // Only one overlay at a time: pressing the keys again while one is open does nothing.
+        // The lock is given back as soon as the overlay is closed (below), not when the file is
+        // saved and the notice has gone: the next shortcut press must start a capture at once.
+        let Some(lock) = winsys::take_marker(crate::shotnative::CAPTURE_MARKER) else {
             return 0;
-        }
+        };
         unsafe {
             // Real pixels on every monitor (no scaled-down, virtualised capture).
             windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -1455,6 +1469,7 @@ mod imp {
             });
             r
         };
+        drop(lock);
         let Some((action, rect)) = result else { return 0 };
         let img = crop(&full, rect);
         drop(full);

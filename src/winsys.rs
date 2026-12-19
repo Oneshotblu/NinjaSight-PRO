@@ -648,6 +648,10 @@ pub struct IRect {
     pub b: i32,
 }
 
+/// Pixels of the work area's bottom edge left uncovered in the transparent modes
+/// (physical pixels; Chromium treats a window it cannot see any pixel of as hidden).
+pub const TRANSPARENT_GAP: i32 = 1;
+
 /// What to do about the main window's placement (see `plan_window_fix`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WinFix {
@@ -663,15 +667,21 @@ pub enum WinFix {
 /// rectangles only: `window` (GetWindowRect), `client` (client area in SCREEN
 /// coordinates), `work` (rcWork) and the interface's own idea of the client area
 /// (`egui_inner`, in pixels). A window that is not maximized is never corrected.
-pub fn plan_window_fix(window: IRect, client: IRect, work: IRect, egui_inner: Option<IRect>, maximized: bool) -> WinFix {
+/// `transparent` (no or translucent backdrop): the client area stops `TRANSPARENT_GAP`
+/// px above the work area's bottom edge, otherwise a browser behind it counts as fully
+/// covered and stops painting its video.
+pub fn plan_window_fix(window: IRect, client: IRect, work: IRect, egui_inner: Option<IRect>, maximized: bool, transparent: bool) -> WinFix {
     if !maximized {
         return WinFix::Ok;
     }
     let off = |a: IRect, b: IRect| (a.l - b.l).abs().max((a.t - b.t).abs()).max((a.r - b.r).abs()).max((a.b - b.b).abs());
-    // The window rectangle that leaves the client area exactly on the work area
+    // The client rectangle wanted: the work area, 1 px shorter at the bottom when transparent.
+    let want = IRect { b: work.b - if transparent { TRANSPARENT_GAP } else { 0 }, ..work };
+    // The window rectangle that leaves the client area exactly there
     // (keeps whatever non-client border the window has).
-    let target = IRect { l: work.l - (client.l - window.l), t: work.t - (client.t - window.t), r: work.r + (window.r - client.r), b: work.b + (window.b - client.b) };
-    if off(client, work) > 1 {
+    let target = IRect { l: want.l - (client.l - window.l), t: want.t - (client.t - window.t), r: want.r + (window.r - client.r), b: want.b + (window.b - client.b) };
+    // The 1 px tolerance alone would accept a client that still reaches the bottom edge.
+    if off(client, want) > 1 || (transparent && client.b >= work.b) {
         WinFix::Place(target)
     } else if egui_inner.map(|e| off(e, client) > 2).unwrap_or(false) {
         WinFix::Resync(target)

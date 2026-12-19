@@ -20,6 +20,18 @@ pub fn chrome_frame(dark: bool) -> egui::Frame {
 
 /// Close X for the hidden interface (space): it appears only when the pointer
 /// comes near the top-right corner, in the same place as the normal one.
+fn instance_badge(ui: &mut egui::Ui, n: u32) {
+    let pal = icons::palette(ui.visuals().dark_mode);
+    let (rect, resp) = ui.allocate_exact_size(vec2(26.0, 34.0), egui::Sense::hover());
+    let galley = ui.painter().layout_no_wrap(n.to_string(), icons::semibold(11.5), pal.text);
+    let w = (galley.size().x + 12.0).clamp(22.0, 26.0);
+    let b = Rect::from_center_size(rect.center(), vec2(w, 20.0));
+    let p = ui.painter();
+    p.rect(b, CornerRadius::same(7), pal.hover, Stroke::new(1.0, pal.chrome_border), StrokeKind::Inside);
+    p.galley(pos2(b.center().x - galley.size().x / 2.0, b.center().y - galley.size().y / 2.0), galley, pal.text_dim);
+    resp.on_hover_text(format!("Instance {n} of NinjaSight Pro"));
+}
+
 fn hidden_close(app: &mut App, ctx: &egui::Context, full: Rect) {
     if !app.chrome_hidden || (app.doc.is_some() && app.mode != Mode::View) {
         return;
@@ -179,6 +191,9 @@ pub fn overlays(app: &mut App, ctx: &egui::Context) {
                         }
                         if icon_button(ui, Icon::Pin, "Always on top", app.s.always_on_top, true).clicked() {
                             app.s.always_on_top = !app.s.always_on_top;
+                        }
+                        if let Some(n) = crate::instance::number() {
+                            instance_badge(ui, n);
                         }
                         ui.add_space(4.0);
                         if icon_button(ui, Icon::Minimize, "Minimize", false, true).clicked() {

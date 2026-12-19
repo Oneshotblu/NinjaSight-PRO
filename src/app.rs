@@ -705,10 +705,11 @@ impl App {
             app.check_recovery();
             app.lock_session();
             // System-wide screenshot shortcut.
-            // While this window is open it handles the shortcut (the background helper steps aside).
+            // Whoever holds the shortcut (this window or the background helper) starts the capture itself.
             crate::winsys::hold_marker(crate::winsys::APP_MARKER);
             let hk = crate::winsys::Hotkey::parse(&app.s.shot.hotkey);
-            app.hotkey_rx = Some(crate::winsys::start_hotkey_thread(hk, ctx.clone()));
+            let rx = crate::winsys::start_hotkey_thread(hk, ctx.clone());
+            app.hotkey_rx = Some(crate::screenshot::bridge_hotkey(rx, ctx.clone(), crate::shotnative::spawn_capture));
             // "Always ready": make sure the background helper of the installed copy runs.
             if app.s.shot.always_ready && crate::explorer::running_installed() {
                 let exe = crate::explorer::exe_path();

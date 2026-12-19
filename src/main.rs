@@ -25,6 +25,7 @@ mod i18n;
 mod icon_art;
 mod icons;
 mod imaging;
+mod instance;
 mod pdf;
 mod print;
 mod project;
@@ -296,6 +297,11 @@ fn main() {
                 opts.files = all;
             }
         }
+    }
+
+    // Every open main window shows its instance number; helpers, setup and --screenshot do not.
+    if !opts.installer && opts.screenshot.is_none() {
+        instance::claim();
     }
 
     let s = settings::Settings::load();

@@ -10,7 +10,7 @@ use crate::winsys;
 use crossbeam_channel::Receiver;
 use eframe::egui::{self, Align2, Color32, CornerRadius, Id, Order, Pos2, Rect, Stroke, StrokeKind, TextureHandle, ViewportCommand, pos2, vec2};
 use image::RgbaImage;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -47,8 +47,6 @@ pub struct ShotUi {
     pub launch: Option<String>,
     /// Started only to take a screenshot: close the program when it is done.
     pub exit_when_done: bool,
-    /// Direct capture process running (set when it ends).
-    pub child: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Temporary capture waiting for "Save as…" (removed when the choice ends).
     pub pending_tmp: Option<PathBuf>,
     /// Started only for "Save as…" of a direct capture: close when it is done.
@@ -57,7 +55,7 @@ pub struct ShotUi {
 
 impl Default for ShotUi {
     fn default() -> Self {
-        Self { menu_open: false, stage: Stage::Idle, counter: 1, restore_visible: false, recording_hotkey: false, saved_geom: None, launch: None, exit_when_done: false, child: None, pending_tmp: None, exit_after_save_as: false }
+        Self { menu_open: false, stage: Stage::Idle, counter: 1, restore_visible: false, recording_hotkey: false, saved_geom: None, launch: None, exit_when_done: false, pending_tmp: None, exit_after_save_as: false }
     }
 }
 
@@ -106,14 +104,14 @@ pub fn save_label(folder: Option<&std::path::Path>) -> String {
 
 /// The screenshot keys: straight to the area selection (Space = whole desktop, M = monitor).
 pub fn hotkey(app: &mut App, ctx: &egui::Context) {
-    if app.shot.child.is_none() && matches!(app.shot.stage, Stage::Idle) {
+    if matches!(app.shot.stage, Stage::Idle) {
         app.shot.menu_open = false;
         start_ex(app, ctx, CaptureMode::Area, false);
     }
 }
 
 pub fn trigger(app: &mut App, ctx: &egui::Context) {
-    if app.shot.child.is_none() && matches!(app.shot.stage, Stage::Idle) {
+    if matches!(app.shot.stage, Stage::Idle) {
         app.shot.menu_open = true;
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
@@ -135,7 +133,7 @@ fn start_ex(app: &mut App, ctx: &egui::Context, mode: CaptureMode, force_hide: b
         CaptureMode::Monitor(i) => format!("monitor:{i}"),
         CaptureMode::Area => "area".to_string(),
     };
-    if spawn_direct(app, ctx, &arg) {
+    if !app.ui_test && crate::shotnative::spawn_capture(&arg) {
         return;
     }
     // Fallback (helper could not be started): capture inside this window.
@@ -165,28 +163,30 @@ fn start_ex(app: &mut App, ctx: &egui::Context, mode: CaptureMode, force_hide: b
     app.shot.stage = Stage::Capturing { rx, area: mode == CaptureMode::Area, started: App::now(ctx) };
 }
 
-/// Starts the direct capture (`--shot <arg>`) and hides this window until it is done.
-pub fn spawn_direct(app: &mut App, ctx: &egui::Context, arg: &str) -> bool {
-    if app.ui_test {
-        return false;
-    }
-    crate::shotnative::allow_foreground();
-    match std::process::Command::new(crate::explorer::exe_path()).args(["--shot", arg]).spawn() {
-        Ok(mut child) => {
-            // The NinjaSight window stays visible, so it is part of the capture in every mode.
-            let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            app.shot.child = Some(done.clone());
-            let c = ctx.clone();
-            std::thread::spawn(move || {
-                let _ = child.wait();
-                done.store(true, std::sync::atomic::Ordering::SeqCst);
-                c.request_repaint();
-            });
-            true
-        }
-        Err(_) => false,
-    }
+/// The system-wide shortcut is handled on its own thread, not in a UI frame: while the window is
+/// minimised or hidden eframe runs no frame (only `App::logic`), so a capture started from a frame
+/// would wait until the window is shown again. `spawn` starts the direct capture; the returned
+/// channel only carries the presses it could not start (the window then captures by itself).
+pub fn bridge_hotkey(rx: Receiver<()>, ctx: egui::Context, spawn: fn(&str) -> bool) -> Receiver<()> {
+    let (tx, ui_rx) = crossbeam_channel::unbounded();
+    std::thread::Builder::new()
+        .name("hotkey-bridge".into())
+        .spawn(move || {
+            while rx.recv().is_ok() {
+                if spawn("area") {
+                    CLOSE_MENU.store(true, std::sync::atomic::Ordering::SeqCst);
+                } else {
+                    let _ = tx.send(());
+                }
+                ctx.request_repaint();
+            }
+        })
+        .ok();
+    ui_rx
 }
+
+/// Set by the shortcut thread: the capture menu, if open, closes on the next frame.
+static CLOSE_MENU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn show_again(app: &mut App, ctx: &egui::Context) {
     if app.shot.restore_visible {
@@ -206,12 +206,8 @@ fn texture(ctx: &egui::Context, img: &RgbaImage, name: &str) -> TextureHandle {
 
 /// Called every frame: advances the capture, draws the menu and the overlays.
 pub fn frame(app: &mut App, ctx: &egui::Context) {
-    // The direct capture has finished: show this window again.
-    if app.shot.child.as_ref().map(|d| d.load(std::sync::atomic::Ordering::SeqCst)).unwrap_or(false) {
-        app.shot.child = None;
-        show_again(app, ctx);
-    } else if app.shot.child.is_some() {
-        ctx.request_repaint_after(std::time::Duration::from_millis(300));
+    if CLOSE_MENU.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        app.shot.menu_open = false;
     }
     // "Save as…" of a direct capture has ended (saved or cancelled).
     if app.shot.pending_tmp.is_some() && !app.picking() {
@@ -836,15 +832,22 @@ pub fn file_name_with(st: &crate::settings::ShotSettings, n: u32, ext: &str) -> 
 pub fn save_into(st: &crate::settings::ShotSettings, img: &RgbaImage, folder: &std::path::Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(folder).map_err(|e| format!("Cannot create {}: {e}", folder.display()))?;
     let ext = if st.png { "png" } else { "jpg" };
+    // Encode first, choose the name last: the next capture may be saving into this folder at the same time.
+    let bytes = encode(img, Path::new(&format!("x.{ext}")), st.quality)?;
     let out = imaging::unique_path(&folder.join(file_name_with(st, 1, ext)));
-    write(img, &out, st.quality)?;
+    imaging::write_atomic(&out, &bytes)?;
     Ok(out)
 }
 
 pub fn write(img: &RgbaImage, out: &std::path::Path, quality: u8) -> Result<(), String> {
+    imaging::write_atomic(out, &encode(img, out, quality)?)
+}
+
+/// The bytes of `img` in the format `out`'s extension names.
+fn encode(img: &RgbaImage, out: &std::path::Path, quality: u8) -> Result<Vec<u8>, String> {
     let png = imaging::ext_of(out) != "jpg" && imaging::ext_of(out) != "jpeg";
     let enc = imaging::EncodeSettings { format: if png { imaging::OutFormat::Png } else { imaging::OutFormat::Jpeg }, jpeg_quality: quality, keep_exif: false, keep_icc: false, ..Default::default() };
-    imaging::encode(img, &enc, &Default::default()).and_then(|b| imaging::write_atomic(out, &b))
+    imaging::encode(img, &enc, &Default::default())
 }
 
 fn save_to(app: &mut App, img: &RgbaImage, folder: &std::path::Path) -> Result<PathBuf, String> {

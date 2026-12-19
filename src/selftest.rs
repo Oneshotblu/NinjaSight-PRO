@@ -911,6 +911,41 @@ pub fn run(dir: &Path) -> i32 {
         t.check("default screenshot keys are valid", crate::winsys::Hotkey::parse(&crate::settings::ShotSettings::default().hotkey).is_some(), crate::settings::ShotSettings::default().hotkey);
     }
 
+    // Shortcut presses start the capture on their own thread (no UI frame), and the next press is
+    // accepted as soon as the overlay is closed.
+    {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        static STARTED: AtomicU32 = AtomicU32::new(0);
+        static WORKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+        fn fake(_arg: &str) -> bool {
+            STARTED.fetch_add(1, SeqCst);
+            WORKS.load(SeqCst)
+        }
+        let wait = |n: u32| (0..100).any(|_| STARTED.load(SeqCst) >= n || { std::thread::sleep(std::time::Duration::from_millis(10)); false });
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let ctx = eframe::egui::Context::default();
+        let ui_rx = crate::screenshot::bridge_hotkey(rx, ctx.clone(), fake);
+        tx.send(()).unwrap();
+        let first = wait(1);
+        tx.send(()).unwrap();
+        tx.send(()).unwrap();
+        let again = wait(3);
+        t.check("shortcut: every press starts a capture on its own thread, none is ignored", first && again && STARTED.load(SeqCst) == 3, format!("started {}", STARTED.load(SeqCst)));
+        t.check("shortcut: the idle window is woken (repaint requested) without a frame", ctx.has_requested_repaint(), String::new());
+        t.check("shortcut: the window gets no press when the capture started", ui_rx.try_recv().is_err(), String::new());
+        WORKS.store(false, SeqCst);
+        tx.send(()).unwrap();
+        let fallback = ui_rx.recv_timeout(std::time::Duration::from_secs(1)).is_ok();
+        t.check("shortcut: a press that could not start the capture is handed to the window", fallback, String::new());
+        // The overlay lock: refused while open, free again the moment it is closed.
+        let name = format!("NinjaSightPro.SelfTest.Shot.{}", std::process::id());
+        let open = crate::winsys::take_marker(&name);
+        let busy = crate::winsys::take_marker(&name).is_none();
+        drop(open);
+        let freed = crate::winsys::take_marker(&name).is_some();
+        t.check("capture lock: refused while the overlay is open, free once it is closed", busy && freed && crate::shotnative::CAPTURE_MARKER == "NinjaSightPro.Shot", format!("{busy} {freed}"));
+    }
+
     // The screenshot shortcut comes back by itself once the helper process lets it go.
     #[cfg(windows)]
     {
@@ -1354,19 +1389,32 @@ pub fn run(dir: &Path) -> i32 {
         use crate::winsys::{plan_window_fix, IRect, WinFix};
         let r = |l, t, r, b| IRect { l, t, r, b };
         let work = r(0, 0, 1920, 1040);
-        let ok = plan_window_fix(r(-8, -8, 1928, 1048), work, work, Some(work), true);
+        let ok = plan_window_fix(r(-8, -8, 1928, 1048), work, work, Some(work), true, false);
         t.check("window placement: client on the work area needs no fix", ok == WinFix::Ok, format!("{ok:?}"));
         let low = r(0, 18, 1920, 1040);
-        let fix = plan_window_fix(low, low, work, Some(low), true);
+        let fix = plan_window_fix(low, low, work, Some(low), true, false);
         t.check("window placement: client 18 px below the work area top is moved to the work area", fix == WinFix::Place(work), format!("{fix:?}"));
-        let framed = plan_window_fix(r(-8, -8, 1928, 1048), r(0, 18, 1920, 1040), work, None, true);
+        let framed = plan_window_fix(r(-8, -8, 1928, 1048), r(0, 18, 1920, 1040), work, None, true, false);
         t.check("window placement: a window border is kept when correcting", framed == WinFix::Place(r(-8, -26, 1928, 1048)), format!("{framed:?}"));
-        let skew = plan_window_fix(work, work, work, Some(r(0, 18, 1920, 1040)), true);
+        let skew = plan_window_fix(work, work, work, Some(r(0, 18, 1920, 1040)), true, false);
         t.check("window placement: interface rectangle off by 18 px re-syncs", skew == WinFix::Resync(work), format!("{skew:?}"));
-        let near = plan_window_fix(work, r(1, 1, 1919, 1040), work, Some(r(0, 2, 1920, 1040)), true);
+        let near = plan_window_fix(work, r(1, 1, 1919, 1040), work, Some(r(0, 2, 1920, 1040)), true, false);
         t.check("window placement: 1-2 px rounding is tolerated", near == WinFix::Ok, format!("{near:?}"));
-        let floating = plan_window_fix(low, low, work, Some(low), false);
+        let floating = plan_window_fix(low, low, work, Some(low), false, false);
         t.check("window placement: a window that is not maximized is left alone", floating == WinFix::Ok, format!("{floating:?}"));
+        // Transparent modes: 1 px shorter at the bottom so a browser behind is never fully covered
+        // (it would stop painting its video); the client origin stays at the work-area top-left.
+        let short = r(0, 0, 1920, 1039);
+        let tr = plan_window_fix(work, work, work, Some(work), true, true);
+        t.check("window placement (transparent): a window covering the whole work area is shortened by 1 px", tr == WinFix::Place(short), format!("{tr:?}"));
+        let tr_ok = plan_window_fix(short, short, work, Some(short), true, true);
+        t.check("window placement (transparent): the shortened window is accepted", tr_ok == WinFix::Ok, format!("{tr_ok:?}"));
+        let tr_low = plan_window_fix(low, low, work, Some(low), true, true);
+        t.check("window placement (transparent): client origin still goes to the work-area top-left", tr_low == WinFix::Place(short), format!("{tr_low:?}"));
+        let tr_framed = plan_window_fix(r(-8, -8, 1928, 1048), work, work, None, true, true);
+        t.check("window placement (transparent): a window border is kept", tr_framed == WinFix::Place(r(-8, -8, 1928, 1047)), format!("{tr_framed:?}"));
+        let opaque_short = plan_window_fix(short, short, work, Some(short), true, false);
+        t.check("window placement (opaque): 1 px short is within the tolerance and left alone", opaque_short == WinFix::Ok, format!("{opaque_short:?}"));
     }
 
     // 1.3.2: folder order and annotations defaults, and the one-time settings migration.
@@ -1389,6 +1437,23 @@ pub fn run(dir: &Path) -> i32 {
         let mut again: Settings = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
         again.migrate();
         t.check("changed folder order and annotation choice are kept after the migration", again.sort == SortMode::Size && again.sort_desc && !again.include_annotations, format!("{:?} desc={} include={}", again.sort, again.sort_desc, again.include_annotations));
+    }
+
+    // Instance numbers: the lowest free named mutex is claimed, and a released one is reused.
+    #[cfg(windows)]
+    {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let prefix = format!("NinjaSightPro.Selftest.{}.{nanos}.", std::process::id());
+        let a = crate::instance::claim_in(&prefix);
+        let b = crate::instance::claim_in(&prefix);
+        let c = crate::instance::claim_in(&prefix);
+        let nums: Vec<Option<u32>> = [a.as_ref(), b.as_ref(), c.as_ref()].iter().map(|x| x.as_ref().map(|(n, _)| *n)).collect();
+        t.check("instance numbers: three claims give 1, 2, 3", nums == [Some(1), Some(2), Some(3)], format!("{nums:?}"));
+        drop(b);
+        let d = crate::instance::claim_in(&prefix);
+        let dnum = d.as_ref().map(|(n, _)| *n);
+        t.check("instance numbers: releasing 2 makes it the next claim", dnum == Some(2), format!("{dnum:?}"));
+        drop((a, c, d));
     }
 
     println!("\n{} passed, {} failed", t.pass, t.fail);

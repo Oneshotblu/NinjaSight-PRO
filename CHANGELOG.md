@@ -2,6 +2,11 @@
 
 Version history of NinjaSight Pro, newest first; the setup and the update window read the "### New in X.Y.Z" sections below.
 
+### New in 1.3.4
+- **Fixed: a video behind the program froze** when NinjaSight Pro was open without background (transparent or Floating picture): the window now leaves the browser one pixel visible, so the browser keeps playing.
+- **Faster screenshots:** the shortcut starts the capture at once even when NinjaSight Pro is minimised or not in focus, and a second screenshot can be taken as soon as the first capture screen closes.
+- **Instance number:** every open NinjaSight Pro window shows its number (1, 2, 3…) at the top right, next to the window buttons.
+
 ### New in 1.3.3
 - **Crop rotates up to 90°:** the straighten angle in Crop now goes from -90° to +90° (slider, number field or dragging; Shift = whole degrees); at ±90° the picture turns exactly, with no black edges.
 - **Fixed: Batch resize took the whole folder.** Starting it from the viewer's menu or the Resize panel now queues only the pictures selected in the image browser; the whole folder is added only when nothing is selected or a folder is chosen.

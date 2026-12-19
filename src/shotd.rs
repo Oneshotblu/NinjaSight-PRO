@@ -1,7 +1,9 @@
 //! Background screenshot helper (`--shot-helper`): a tiny window-less process
 //! started with Windows that waits for the screenshot shortcut even when
-//! NinjaSight Pro is closed. When a NinjaSight window is open, the shortcut is
-//! left to that window. The helper stops when "Always ready" is switched off,
+//! NinjaSight Pro is closed. It keeps the shortcut while a NinjaSight window is
+//! open too (the window starts the same direct capture), so a press is never
+//! lost in a handover; when it does not hold it (a window has it), it takes it
+//! as soon as it is free. The helper stops when "Always ready" is switched off,
 //! when it is asked to (uninstall, update) or when its program is removed.
 
 use crate::settings::Settings;
@@ -23,15 +25,13 @@ pub fn run() -> i32 {
     }
     let exe = std::env::current_exe().unwrap_or_default();
     let mut hotkey_text = s.shot.hotkey.clone();
-    let app_open = || winsys::marker_exists(winsys::APP_MARKER);
-    let rx = winsys::start_hotkey_thread_opt(if app_open() { None } else { Hotkey::parse(&hotkey_text) }, None);
+    let rx = winsys::start_hotkey_thread_opt(Hotkey::parse(&hotkey_text), None);
     let mut ticks = 0u32;
     loop {
-        match rx.recv_timeout(Duration::from_millis(700)) {
+        match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(()) => {
                 // Direct capture (area; Space = whole desktop, M = monitor), no NinjaSight window.
-                crate::shotnative::allow_foreground();
-                let _ = std::process::Command::new(&exe).args(["--shot", "area"]).spawn();
+                crate::shotnative::spawn_capture("area");
             }
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
             Err(_) => return 0,
@@ -39,22 +39,21 @@ pub fn run() -> i32 {
         if winsys::signal_raised(stop) || !exe.exists() {
             return 0;
         }
-        // A NinjaSight window handles the shortcut itself while it is open.
-        let wanted = !app_open();
-        if wanted != winsys::hotkey_registered() {
-            winsys::set_hotkey(if wanted { Hotkey::parse(&hotkey_text) } else { None });
+        // A window (or another program) had the shortcut: take it the moment it lets go.
+        if !winsys::hotkey_registered() {
+            if let Some(h) = Hotkey::parse(&hotkey_text) {
+                winsys::set_hotkey(Some(h));
+            }
         }
         ticks += 1;
-        if ticks % 4 == 0 {
+        if ticks % 12 == 0 {
             let s = Settings::load();
             if !s.shot.always_ready {
                 return 0;
             }
             if s.shot.hotkey != hotkey_text {
                 hotkey_text = s.shot.hotkey.clone();
-                if wanted {
-                    winsys::set_hotkey(Hotkey::parse(&hotkey_text));
-                }
+                winsys::set_hotkey(Hotkey::parse(&hotkey_text));
             }
         }
     }

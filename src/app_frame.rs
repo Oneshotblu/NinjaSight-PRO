@@ -291,7 +291,7 @@ impl App {
     }
 
     /// Makes sure a maximized window's client area is exactly the monitor's work area
-    /// and agrees with the interface's own rectangle; if not it is placed there by hand.
+    /// (1 px shorter at the bottom while transparent) and agrees with the interface's own rectangle; if not it is placed there by hand.
     /// Returns true when it moved the window. Writes `window-diagnostics.txt` on a
     /// correction and (with `log`) once when the placement has settled.
     #[cfg(windows)]
@@ -302,7 +302,10 @@ impl App {
         let (ppp, inner) = ctx.input(|i| (i.pixels_per_point(), i.viewport().inner_rect));
         let einner = inner.map(|r| IRect { l: (r.min.x * ppp).round() as i32, t: (r.min.y * ppp).round() as i32, r: (r.max.x * ppp).round() as i32, b: (r.max.y * ppp).round() as i32 });
         let want_max = self.maximized && !self.fullscreen;
-        let plan = crate::winsys::plan_window_fix(g.window, g.client, g.work, einner, want_max);
+        // Floating picture or a translucent backdrop: the desktop shows through, so a browser behind
+        // must keep painting its video; it does only if our window leaves a sliver of it uncovered.
+        let transparent = self.s.window_mode == settings::WindowMode::Floating || self.s.bg_opacity.clamp(0.3, 1.0) < 1.0;
+        let plan = crate::winsys::plan_window_fix(g.window, g.client, g.work, einner, want_max, transparent);
         // winit keeps WS_CAPTION on undecorated windows (it hides the caption in WM_NCCALCSIZE).
         // The photo's strip is as tall as the system caption (23 px at 100 %), so on a maximized
         // window the caption bits are removed too, even when the rectangles look right.
@@ -326,7 +329,7 @@ impl App {
             let rc = |r: IRect| format!("{},{} {}x{}", r.l, r.t, r.r - r.l, r.b - r.t);
             let after = crate::winsys::window_geom(hwnd).filter(|_| placed).map(|a| format!(" -> client {} window {}", rc(a.client), rc(a.window))).unwrap_or_default();
             let line = format!(
-                "{} [{why}] maximized={} fullscreen={} window {} client {} (origin {},{}) monitor {} work {} dpi {} style {:#x} egui inner {} ppp {:.3} fix {plan:?} strip_caption {caption}{after}",
+                "{} [{why}] maximized={} fullscreen={} window {} client {} (origin {},{}) monitor {} work {} dpi {} style {:#x} egui inner {} ppp {:.3} fix {plan:?} strip_caption {caption} transparent {transparent}{after}",
                 chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
                 self.maximized,
                 self.fullscreen,
