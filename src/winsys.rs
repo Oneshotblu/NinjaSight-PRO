@@ -299,6 +299,31 @@ mod imp {
         }
     }
 
+    /// A named marker that is given back when this is dropped (see `take_marker`).
+    pub struct MarkerGuard(usize);
+
+    impl Drop for MarkerGuard {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0 as _) };
+            }
+        }
+    }
+
+    /// Like `hold_marker`, but released on drop. None = another holder (or thread) has it.
+    /// If the system refuses to create it at all, the caller is let through (nothing to coordinate with).
+    pub fn take_marker(name: &str) -> Option<MarkerGuard> {
+        unsafe {
+            let h = windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, wname(name).as_ptr());
+            let existed = windows_sys::Win32::Foundation::GetLastError() == windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
+            if existed {
+                windows_sys::Win32::Foundation::CloseHandle(h);
+                return None;
+            }
+            Some(MarkerGuard(h as usize))
+        }
+    }
+
     /// Is some process holding the named marker?
     pub fn marker_exists(name: &str) -> bool {
         unsafe {
@@ -437,6 +462,10 @@ mod imp {
     pub fn hold_marker(_name: &str) -> bool {
         true
     }
+    pub struct MarkerGuard;
+    pub fn take_marker(_name: &str) -> Option<MarkerGuard> {
+        Some(MarkerGuard)
+    }
     pub fn marker_exists(_name: &str) -> bool {
         false
     }
@@ -546,7 +575,7 @@ pub use imp::{close_windows_of, other_instances, terminate};
 
 pub use imp::{
     capture, create_signal, cursor_pos, hold_marker, hotkey_registered, is_elevated, marker_exists, monitors, raise_signal, run_elevated, run_elevated_wait, set_hotkey, shell_open,
-    signal_raised, start_hotkey_thread, start_hotkey_thread_opt, virtual_screen,
+    signal_raised, start_hotkey_thread, start_hotkey_thread_opt, take_marker, virtual_screen,
 };
 
 /// Marker held by every running NinjaSight window (the background helper then

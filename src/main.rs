@@ -29,6 +29,7 @@ mod pdf;
 mod print;
 mod project;
 mod render;
+mod resize_collect;
 mod restore;
 mod retouch;
 mod screenshot;
@@ -282,6 +283,20 @@ fn main() {
     let installer = opts.installer;
     opts = parse_start(&args);
     opts.installer |= installer;
+    // Explorer starts "Resize" once per selected picture: the first process gathers the
+    // paths of the others (they exit) and opens ONE batch window with only those pictures.
+    if opts.resize && !opts.batch && opts.screenshot.is_none() && opts.show.is_none() && !opts.files.is_empty() {
+        match resize_collect::collect(&opts.files) {
+            None => std::process::exit(0),
+            Some(all) if all.is_empty() => std::process::exit(0), // another collector took ours
+            Some(all) => {
+                // One picture: today's Resize panel; several: the batch window.
+                opts.batch = all.len() > 1;
+                opts.resize = !opts.batch;
+                opts.files = all;
+            }
+        }
+    }
 
     let s = settings::Settings::load();
     let mut vp = egui::ViewportBuilder::default()

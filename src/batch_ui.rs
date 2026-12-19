@@ -129,6 +129,35 @@ impl BatchUi {
         }
         self.progress = None;
     }
+
+    /// Queues what the person chose: exactly those pictures, never the rest of their folder.
+    /// Only with nothing chosen (and an empty queue) is the folder shown added whole.
+    pub fn seed(&mut self, chosen: &[PathBuf], folder: Option<&Path>) {
+        if !chosen.is_empty() {
+            for p in chosen {
+                self.add_path(p, false);
+            }
+        } else if let (true, Some(dir)) = (self.items.is_empty(), folder) {
+            self.add_path(dir, false);
+        }
+    }
+}
+
+impl App {
+    /// Pictures ticked in the image browser, in folder order.
+    pub fn browser_choice(&self) -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = self.folder.iter().map(|e| e.path.clone()).filter(|p| self.browser.selected.contains(p)).collect();
+        let extra: Vec<PathBuf> = self.browser.selected.iter().filter(|p| !v.contains(p)).cloned().collect();
+        v.extend(extra);
+        v
+    }
+
+    /// Opens Batch resize on the pictures chosen in the image browser, else on the folder shown.
+    pub fn open_batch_for_choice(&mut self) {
+        self.batch.open = true;
+        let chosen = self.browser_choice();
+        self.batch.seed(&chosen, self.folder_dir.as_deref());
+    }
 }
 
 fn state_label(s: &ItemState) -> (String, Color32) {

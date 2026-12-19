@@ -709,6 +709,34 @@ pub fn run(dir: &Path) -> i32 {
         d3.idle(&mut a3, 3);
         check("right-click Batch resize opens the batch window with the folder", a3.batch.open && !a3.batch.items.is_empty(), format!("{} file(s) queued", a3.batch.items.len()));
 
+        // Only some pictures chosen: the queue holds exactly those, not the whole folder.
+        let pick = dir.join("batch-pick");
+        let _ = std::fs::create_dir_all(&pick);
+        let five: Vec<std::path::PathBuf> = (1..=5).map(|i| pick.join(format!("foto {i} è.png"))).collect();
+        for p in &five {
+            let _ = std::fs::copy(dir.join("uitest.png"), p);
+        }
+        let names = |a: &App| -> Vec<std::path::PathBuf> {
+            let mut v: Vec<_> = a.batch.items.iter().map(|i| i.path.clone()).collect();
+            v.sort();
+            v
+        };
+        let args: Vec<std::ffi::OsString> = vec!["--batch".into(), five[1].clone().into_os_string(), five[3].clone().into_os_string()];
+        let mut a3b = App::with_ctx(egui::Context::default(), crate::parse_start(&args));
+        a3b.recovery = None;
+        check("Batch resize started with 2 of 5 files queues exactly those 2", a3b.batch.open && names(&a3b) == vec![five[1].clone(), five[3].clone()], format!("{:?}", names(&a3b)));
+        // The viewer's Batch resize with 2 pictures ticked in the image browser.
+        a3b.batch.items.clear();
+        a3b.folder_dir = Some(pick.clone());
+        a3b.browser.selected.insert(five[0].clone());
+        a3b.browser.selected.insert(five[4].clone());
+        a3b.open_batch_for_choice();
+        check("viewer Batch resize with 2 of 5 ticked queues exactly those 2", names(&a3b) == vec![five[0].clone(), five[4].clone()], format!("{:?}", names(&a3b)));
+        a3b.batch.items.clear();
+        a3b.browser.selected.clear();
+        a3b.open_batch_for_choice();
+        check("viewer Batch resize with nothing ticked queues the whole folder", a3b.batch.items.len() == 5, format!("{}", a3b.batch.items.len()));
+
         let args: Vec<std::ffi::OsString> = vec!["--shot".into(), "menu".into()];
         let ctx4 = egui::Context::default();
         let mut a4 = App::with_ctx(ctx4.clone(), crate::parse_start(&args));

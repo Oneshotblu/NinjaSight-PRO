@@ -1073,12 +1073,7 @@ pub fn context_menu(app: &mut App, ui: &mut egui::Ui) {
             ui.close();
         }
         if ui.button("Batch resize…   Ctrl+B").clicked() {
-            app.batch.open = true;
-            if let Some(dir) = app.folder_dir.clone() {
-                if app.batch.items.is_empty() {
-                    app.batch.add_path(&dir, false);
-                }
-            }
+            app.open_batch_for_choice();
             ui.close();
         }
         if ui.button("Export…   Ctrl+E").clicked() {

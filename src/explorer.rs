@@ -545,6 +545,9 @@ mod imp {
             if o.context_resize {
                 set(&format!("{sfa}\\NinjaSightPro.Resize"), "", "Resize with NinjaSight Pro")?;
                 set(&format!("{sfa}\\NinjaSightPro.Resize"), "Icon", &icon)?;
+                // Several pictures selected: Explorer keeps the command (the default model hides it above 15
+                // items) and starts one process per picture; they are merged in resize_collect.rs.
+                set(&format!("{sfa}\\NinjaSightPro.Resize"), "MultiSelectModel", "Player")?;
                 set(&format!("{sfa}\\NinjaSightPro.Resize\\command"), "", &resize_cmd)?;
             } else {
                 del(&format!("{sfa}\\NinjaSightPro.Resize"));

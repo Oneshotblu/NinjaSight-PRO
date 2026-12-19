@@ -424,15 +424,11 @@ pub fn resize_panel(app: &mut App, ui: &mut egui::Ui) {
                     app.s.user_presets.push(p);
                     app.resize.new_preset.clear();
                 }
-                if ui.button("Batch resize this folder…").clicked() {
-                    app.batch.open = true;
+                let chosen = app.browser.selected.len();
+                if ui.button(if chosen > 0 { format!("Batch resize the {chosen} selected…") } else { "Batch resize this folder…".to_string() }).clicked() {
                     app.batch.settings.resize = app.resize.spec.clone();
                     app.batch.settings.encode = app.resize.enc.clone();
-                    if let Some(dir) = app.folder_dir.clone() {
-                        if app.batch.items.is_empty() {
-                            app.batch.add_path(&dir, false);
-                        }
-                    }
+                    app.open_batch_for_choice();
                 }
                 ui.add_space(6.0);
                 ui.label(egui::RichText::new("The original file is never overwritten.").size(12.0).color(pal.text_dim));

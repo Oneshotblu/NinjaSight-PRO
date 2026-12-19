@@ -396,6 +396,21 @@ pub fn warp_perspective(img: &RgbaImage, quad: [P; 4]) -> Result<(RgbaImage, [f6
     Ok((out, fwd))
 }
 
+/// Sine and cosine of `angle_deg`, exact at multiples of 90°: a quarter turn must
+/// copy pixels instead of blending them across a 1-px seam.
+fn sin_cos(angle_deg: f32) -> (f32, f32) {
+    let q = (angle_deg / 90.0).round();
+    if (angle_deg - q * 90.0).abs() < 0.01 {
+        return match (q as i64).rem_euclid(4) {
+            0 => (0.0, 1.0),
+            1 => (1.0, 0.0),
+            2 => (0.0, -1.0),
+            _ => (-1.0, 0.0),
+        };
+    }
+    angle_deg.to_radians().sin_cos()
+}
+
 /// The crop's size after rounding (the produced picture's dimensions).
 fn crop_size(r: R) -> (u32, u32) {
     (r.w.round().max(1.0) as u32, r.h.round().max(1.0) as u32)
@@ -407,7 +422,7 @@ fn crop_size(r: R) -> (u32, u32) {
 pub fn rotated_crop(img: &RgbaImage, r: R, angle_deg: f32) -> RgbaImage {
     let (w, h) = crop_size(r);
     let c = r.center();
-    let (s, co) = angle_deg.to_radians().sin_cos();
+    let (s, co) = sin_cos(angle_deg);
     let (cw, ch) = (w as f32 / 2.0, h as f32 / 2.0);
     let (sw, sh) = (img.width() as i64, img.height() as i64);
     let src = img.as_raw();
@@ -447,7 +462,8 @@ pub fn rotated_crop(img: &RgbaImage, r: R, angle_deg: f32) -> RgbaImage {
 pub fn crop_homography(r: R, angle_deg: f32) -> [f64; 9] {
     let (w, h) = crop_size(r);
     let c = r.center();
-    let (s, co) = (angle_deg as f64).to_radians().sin_cos();
+    let (s, co) = sin_cos(angle_deg);
+    let (s, co) = (s as f64, co as f64);
     let (cx, cy) = (c.x as f64, c.y as f64);
     let (w, h) = (w as f64, h as f64);
     [co, s, w / 2.0 - co * cx - s * cy, -s, co, h / 2.0 + s * cx - co * cy, 0.0, 0.0, 1.0]
@@ -496,8 +512,12 @@ pub struct EditState {
     /// Width / height of the crop; 0 = free, -1 = same as the picture.
     pub crop_ratio: f32,
     /// Turn of the crop frame in degrees, clockwise on screen: `crop` is the
-    /// unrotated rectangle and turns around its own centre.
+    /// unrotated rectangle and turns around its own centre. -90..=90.
     pub crop_angle: f32,
+    /// The frame's size before the clamp shrank it, valid at `crop_ref_angle`:
+    /// a quarter turn swaps it, so turning back and forth gives the size back.
+    crop_ref: (f32, f32),
+    crop_ref_angle: f32,
     crop_drag: Option<CropDrag>,
     pub persp: Option<[P; 4]>,
     persp_drag: Option<usize>,
@@ -581,6 +601,8 @@ impl Default for EditState {
             crop: None,
             crop_ratio: 0.0,
             crop_angle: 0.0,
+            crop_ref: (0.0, 0.0),
+            crop_ref_angle: 0.0,
             crop_drag: None,
             persp: None,
             persp_drag: None,
@@ -641,6 +663,8 @@ impl EditState {
         self.show_original = false;
         self.crop = None;
         self.crop_angle = 0.0;
+        self.crop_ref = (0.0, 0.0);
+        self.crop_ref_angle = 0.0;
         self.crop_drag = None;
         self.persp = None;
         self.persp_drag = None;
@@ -673,6 +697,8 @@ pub fn sync(app: &mut App) {
     if app.tool != Tool::Crop {
         app.edit.crop = None;
         app.edit.crop_angle = 0.0;
+        app.edit.crop_ref = (0.0, 0.0);
+        app.edit.crop_ref_angle = 0.0;
         app.edit.crop_drag = None;
     }
     if app.tool != Tool::Perspective {
@@ -1103,7 +1129,7 @@ fn fit_inside(r: R, angle: f32, b: &R) -> R {
     if angle.abs() < 0.01 {
         return clamp_rect(r, b);
     }
-    let (s, co) = angle.to_radians().sin_cos();
+    let (s, co) = sin_cos(angle);
     // Half extents of the turned frame along x and y (its bounding box).
     let hx = (r.w / 2.0 * co).abs() + (r.h / 2.0 * s).abs();
     let hy = (r.w / 2.0 * s).abs() + (r.h / 2.0 * co).abs();
@@ -1114,6 +1140,25 @@ fn fit_inside(r: R, angle: f32, b: &R) -> R {
     let w = (r.w * k).max(2.0);
     let h = (r.h * k).max(2.0);
     R { x: cx - w / 2.0, y: cy - h / 2.0, w, h }
+}
+
+/// A quarter turn turns the frame with the picture: its sides swap, so the whole
+/// picture crops to the whole turned picture. Other angles only straighten the
+/// picture under the frame.
+fn turn_frame(r: R, from: f32, to: f32) -> R {
+    let quarter = |a: f32| (a.abs() - 90.0).abs() < 0.01;
+    if quarter(from) == quarter(to) {
+        return r;
+    }
+    let c = r.center();
+    let (w, h) = (r.h, r.w);
+    R { x: c.x - w / 2.0, y: c.y - h / 2.0, w, h }
+}
+
+/// The crop frame after the turn went from `from` to `to` degrees, kept inside a
+/// `w` × `h` picture. The crop tool and the self-check share it.
+pub fn crop_frame(r: R, from: f32, to: f32, w: u32, h: u32) -> R {
+    fit_inside(turn_frame(r, from, to), to, &R { x: 0.0, y: 0.0, w: w as f32, h: h as f32 })
 }
 
 /// A rectangle whose centre was moved in the unrotated frame `c0` back into the
@@ -1159,6 +1204,8 @@ pub fn tool_input(app: &mut App, resp: &egui::Response, ctx: &egui::Context) {
         Tool::Crop => {
             if app.edit.crop.is_none() {
                 app.edit.crop = Some(R { x: b.w * 0.05, y: b.h * 0.05, w: b.w * 0.9, h: b.h * 0.9 });
+                app.edit.crop_ref = (b.w * 0.9, b.h * 0.9);
+                app.edit.crop_ref_angle = app.edit.crop_angle;
             }
             let crop = app.edit.crop.unwrap();
             let angle = app.edit.crop_angle;
@@ -1181,23 +1228,23 @@ pub fn tool_input(app: &mut App, resp: &egui::Response, ctx: &egui::Context) {
                 if let (Some(pos), Some(drag)) = (resp.interact_pointer_pos(), app.edit.crop_drag) {
                     let raw = to_image(app, pos);
                     let cur = P::new(raw.x.clamp(0.0, b.w), raw.y.clamp(0.0, b.h));
-                    let mut angle = angle;
-                    let next = match drag {
+                    match drag {
                         // The angle follows the line from the centre to the pointer, minus 90°.
                         CropDrag::Rotate => {
                             let a = (raw.y - c0.y).atan2(raw.x - c0.x).to_degrees() + 90.0;
                             let a = if ctx.input(|i| i.modifiers.shift) { a.round() } else { a };
-                            angle = a.clamp(-45.0, 45.0);
-                            app.edit.crop_angle = angle;
-                            Some(crop)
+                            set_crop_angle(app, a);
                         }
-                        CropDrag::New(s) => Some(apply_ratio(app, R::from_points(s, cur))),
+                        CropDrag::New(s) => {
+                            app.edit.crop = Some(fit_inside(apply_ratio(app, R::from_points(s, cur)), angle, &b));
+                            keep_crop_size(app);
+                        }
                         // Move / resize in the frame's own coordinates, then turn the
                         // new centre back into the world (the size stays as computed).
                         CropDrag::Move(s, r0) => {
                             let c0 = r0.center();
                             let (lp, sp) = (cur.rotate_around(c0, -angle), s.rotate_around(c0, -angle));
-                            Some(recenter(R { x: r0.x + lp.x - sp.x, y: r0.y + lp.y - sp.y, ..r0 }, c0, angle))
+                            app.edit.crop = Some(fit_inside(recenter(R { x: r0.x + lp.x - sp.x, y: r0.y + lp.y - sp.y, ..r0 }, c0, angle), angle, &b));
                         }
                         CropDrag::Handle(h, r0) => {
                             let c0 = r0.center();
@@ -1205,11 +1252,9 @@ pub fn tool_input(app: &mut App, resp: &egui::Response, ctx: &egui::Context) {
                             let orig = Annotation::new(0, Shape::Rect { rect: r0 }, Style::default());
                             let mut a = orig.clone();
                             drag_handle(&mut a, &orig, h, lp, false);
-                            Some(recenter(apply_ratio(app, a.frame()), c0, angle))
+                            app.edit.crop = Some(fit_inside(recenter(apply_ratio(app, a.frame()), c0, angle), angle, &b));
+                            keep_crop_size(app);
                         }
-                    };
-                    if let Some(n) = next {
-                        app.edit.crop = Some(fit_inside(n, angle, &b));
                     }
                 }
             }
@@ -1349,6 +1394,7 @@ fn ratio_combo(app: &mut App, ui: &mut egui::Ui) {
             let b = image_bounds(app);
             let next = fit_inside(apply_ratio(app, r), app.edit.crop_angle, &b);
             app.edit.crop = Some(next);
+            keep_crop_size(app);
         }
     }
 }
@@ -1451,24 +1497,40 @@ pub fn slider_row(ui: &mut egui::Ui, label: &str, v: &mut f32, range: std::ops::
     })
 }
 
-/// The crop's turn: slider, then a small button that puts it back to 0°.
+/// The crop's turn: slider, numeric field, then a small button that puts it back to 0°.
 fn angle_controls(app: &mut App, ui: &mut egui::Ui) {
-    let changed = ui.add(egui::Slider::new(&mut app.edit.crop_angle, -45.0..=45.0).step_by(0.1).suffix("°")).changed();
+    let mut angle = app.edit.crop_angle;
+    let slider = ui.add(egui::Slider::new(&mut angle, -90.0..=90.0).step_by(0.1).suffix("°"));
+    let typed = ui.add(egui::DragValue::new(&mut angle).range(-90.0..=90.0).speed(0.5).max_decimals(1).suffix("°")).on_hover_text("Turn in degrees: -90 to 90");
     let zero = ui.small_button("0°").on_hover_text("Straight crop (no turn)").clicked();
-    if zero {
-        app.edit.crop_angle = 0.0;
-    }
-    if changed || zero {
-        fit_crop(app);
+    if slider.changed() || typed.changed() {
+        set_crop_angle(app, angle);
+    } else if zero {
+        set_crop_angle(app, 0.0);
     }
 }
 
-/// Keeps the turned frame whole inside the picture after the angle or ratio changed.
-fn fit_crop(app: &mut App) {
+/// The turn changed: the frame turns with the picture on a quarter turn and gets
+/// its own size back, then the clamp keeps it inside the picture.
+fn set_crop_angle(app: &mut App, angle: f32) {
+    let angle = angle.clamp(-90.0, 90.0);
+    let quarter = |a: f32| (a.abs() - 90.0).abs() < 0.01;
+    let (w0, h0) = app.edit.crop_ref;
+    let (w, h) = if quarter(angle) != quarter(app.edit.crop_ref_angle) { (h0, w0) } else { (w0, h0) };
+    app.edit.crop_angle = angle;
     if let Some(r) = app.edit.crop {
+        let (w, h) = if w0 > 0.0 { (w, h) } else { (r.w, r.h) };
+        let c = r.center();
         let b = image_bounds(app);
-        let angle = app.edit.crop_angle;
-        app.edit.crop = Some(fit_inside(r, angle, &b));
+        app.edit.crop = Some(fit_inside(R { x: c.x - w / 2.0, y: c.y - h / 2.0, w, h }, angle, &b));
+    }
+}
+
+/// Remembers the frame's size for the current turn (the clamp shrinks the frame).
+fn keep_crop_size(app: &mut App) {
+    if let Some(r) = app.edit.crop {
+        app.edit.crop_ref = (r.w, r.h);
+        app.edit.crop_ref_angle = app.edit.crop_angle;
     }
 }
 
@@ -1765,6 +1827,8 @@ pub fn demo_crop_loupe(app: &mut App) {
     let r = R { x: b.w * 0.2, y: b.h * 0.15, w: b.w * 0.6, h: b.h * 0.7 };
     app.edit.crop = Some(r);
     app.edit.crop_angle = 8.0;
+    app.edit.crop_ref = (r.w, r.h);
+    app.edit.crop_ref_angle = 0.0;
     app.edit.crop_drag = Some(CropDrag::Handle(Handle::Corner(0), r));
 }
 

@@ -639,8 +639,9 @@ impl App {
             match it.next().unwrap_or("") {
                 "batch" => {
                     app.batch.open = true;
-                    if let Some(f) = opts.files.first().and_then(|f| if f.is_dir() { Some(f.clone()) } else { f.parent().map(|p| p.to_path_buf()) }) {
-                        app.batch.add_path(&f, false);
+                    // Exactly what was given: a file is one picture, a folder is the whole folder.
+                    for f in &opts.files {
+                        app.batch.add_path(f, false);
                     }
                 }
                 "settings" => {

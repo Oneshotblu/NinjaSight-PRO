@@ -2,6 +2,11 @@
 
 Version history of NinjaSight Pro, newest first; the setup and the update window read the "### New in X.Y.Z" sections below.
 
+### New in 1.3.3
+- **Crop rotates up to 90°:** the straighten angle in Crop now goes from -90° to +90° (slider, number field or dragging; Shift = whole degrees); at ±90° the picture turns exactly, with no black edges.
+- **Fixed: Batch resize took the whole folder.** Starting it from the viewer's menu or the Resize panel now queues only the pictures selected in the image browser; the whole folder is added only when nothing is selected or a folder is chosen.
+- **Several pictures from Explorer:** selecting several pictures and choosing *Resize with NinjaSight Pro* opens one Batch resize window with only those pictures.
+
 ### New in 1.3.2
 - **Folders open sorted by name (A to Z)** in the viewer by default; you can still change the order and it is kept.
 - **Notices on the left:** messages about finished actions appear at the bottom-left, level with the bottom toolbar, stacking upward.

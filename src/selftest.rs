@@ -443,6 +443,46 @@ pub fn run(dir: &Path) -> i32 {
         }
         let off = ((sx / n.max(1.0) - q_dot.x).powi(2) + (sy / n.max(1.0) - q_dot.y).powi(2)).sqrt();
         t.check("crop homography matches the turned crop", n > 10.0 && off < 1.0, format!("{off:.2} px apart"));
+        // The turn goes from -90° to +90°: a quarter turn gives the whole picture
+        // turned, swapped sides and exact corner pixels; 60° stays inside.
+        let mut src = RgbaImage::from_pixel(400, 300, Rgba([128, 128, 128, 255]));
+        let (tr, br, bl, tl) = (Rgba([250, 10, 10, 255]), Rgba([10, 250, 10, 255]), Rgba([10, 10, 250, 255]), Rgba([250, 250, 10, 255]));
+        src.put_pixel(399, 0, tr);
+        src.put_pixel(399, 299, br);
+        src.put_pixel(0, 299, bl);
+        src.put_pixel(0, 0, tl);
+        let full = R { x: 0.0, y: 0.0, w: 400.0, h: 300.0 };
+        let quarter = |from: f32, to: f32, w: f32, h: f32| {
+            let r = crop_frame(R { x: 200.0 - w / 2.0, y: 150.0 - h / 2.0, w, h }, from, to, 400, 300);
+            rotated_crop(&src, r, to)
+        };
+        let cw = quarter(0.0, 90.0, 400.0, 300.0);
+        let ccw = quarter(0.0, -90.0, 400.0, 300.0);
+        let corners_ok = |img: &RgbaImage, c: [Rgba<u8>; 4]| {
+            img.dimensions() == (300, 400) && img.get_pixel(0, 0) == &c[0] && img.get_pixel(299, 0) == &c[1] && img.get_pixel(0, 399) == &c[2] && img.get_pixel(299, 399) == &c[3]
+        };
+        t.check("crop turned +90° gives the picture 300×400, corners exact", corners_ok(&cw, [tr, br, tl, bl]), format!("{:?}", cw.dimensions()));
+        t.check("crop turned -90° gives the picture 300×400, corners the other way", corners_ok(&ccw, [bl, tl, br, tr]), format!("{:?}", ccw.dimensions()));
+        let part = quarter(0.0, 90.0, 360.0, 270.0);
+        t.check(
+            "a 90% frame keeps its share at +90° (270×360, 5% margin)",
+            part.dimensions() == (270, 360) && part.get_pixel(0, 0) == src.get_pixel(379, 15) && part.get_pixel(269, 359) == src.get_pixel(20, 284),
+            format!("{:?}", part.dimensions()),
+        );
+        let r60 = crop_frame(full, 0.0, 60.0, 400, 300);
+        let c = r60.center();
+        let corners_in = r60.corners().iter().all(|p| {
+            let q = p.rotate_around(c, 60.0);
+            q.x >= -0.01 && q.y >= -0.01 && q.x <= 400.01 && q.y <= 300.01
+        });
+        let grey = RgbaImage::from_pixel(400, 300, Rgba([130, 140, 150, 255]));
+        let turned60 = rotated_crop(&grey, r60, 60.0);
+        let solid = turned60.enumerate_pixels().all(|(_, _, p)| p.0 == [130, 140, 150, 255]);
+        t.check(
+            "crop turned 60° stays inside the picture (no black corners)",
+            corners_in && solid && turned60.width() > 2 && turned60.height() > 2 && turned60.width() < 400,
+            format!("{:?} frame {:.0}×{:.0}", turned60.dimensions(), r60.w, r60.h),
+        );
     }
     // Marker fill/border, vector shapes and dashed lines in the exported picture.
     {
@@ -789,6 +829,71 @@ pub fn run(dir: &Path) -> i32 {
             t.check("spherical view 180°: edges at ±90°, looking up shows the top", (l180 - std::f32::consts::FRAC_PI_2).abs() < 1e-5 && up.map(|p| (p - canvas.center()).length() < 20.0).unwrap_or(false), format!("{l180} {up:?}"));
         }
         t.check("middle-button drag gives Letter landscape", l == Some("Letter · landscape") && x1 == 550 && y1 == 425, format!("{x1}×{y1} {l:?}"));
+    }
+
+    // Batch queue: exactly the chosen pictures; a folder only when a folder was chosen.
+    {
+        use std::path::PathBuf;
+        let pick = dir.join("queue-pick");
+        std::fs::create_dir_all(&pick).unwrap();
+        let five: Vec<PathBuf> = (1..=5).map(|i| pick.join(format!("foto {i} è.jpg"))).collect();
+        for p in &five {
+            std::fs::write(p, b"x").unwrap();
+        }
+        let new_queue = || crate::batch_ui::BatchUi::new(&crate::settings::Settings::default());
+        let paths = |q: &crate::batch_ui::BatchUi| -> Vec<PathBuf> {
+            let mut v: Vec<PathBuf> = q.items.iter().map(|i| i.path.clone()).collect();
+            v.sort();
+            v
+        };
+        let mut q = new_queue();
+        q.seed(&[five[1].clone(), five[3].clone()], Some(&pick));
+        t.check("batch queue: 2 of 5 chosen files are exactly those 2", paths(&q) == vec![five[1].clone(), five[3].clone()], format!("{} queued", q.items.len()));
+        q.seed(&[five[1].clone()], Some(&pick));
+        t.check("batch queue: choosing a file twice does not duplicate it", q.items.len() == 2, format!("{}", q.items.len()));
+        q.seed(&[], Some(&pick));
+        t.check("batch queue: nothing chosen does not add the folder to a filled queue", q.items.len() == 2, format!("{}", q.items.len()));
+        let mut q = new_queue();
+        q.seed(&[], Some(&pick));
+        t.check("batch queue: nothing chosen, empty queue adds the whole folder", q.items.len() == 5, format!("{}", q.items.len()));
+        let mut q = new_queue();
+        q.add_path(&pick, false);
+        t.check("batch queue: a folder argument adds all its pictures", paths(&q) == five, format!("{}", q.items.len()));
+
+        // Explorer multi-select: several "--resize <file>" processes (here threads sharing the
+        // same name and spool folder) end as ONE list in the first one.
+        let spool = dir.join("resize-spool");
+        let marker = format!("NinjaSightPro.SelfTest.Collect.{}", std::process::id());
+        let (idle, max) = (std::time::Duration::from_millis(1200), std::time::Duration::from_secs(10));
+        // A leftover of a crashed run, older than the limit, must not join the selection.
+        std::fs::create_dir_all(&spool).unwrap();
+        let old = spool.join("1-1-1.paths");
+        std::fs::write(&old, "C:\\old\\leftover.jpg\n").unwrap();
+        let _ = std::fs::File::options().write(true).open(&old).and_then(|f| f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(600)));
+        let senders: Vec<_> = [vec![five[3].clone()], vec![five[0].clone(), five[1].clone()], vec![five[3].clone()]]
+            .into_iter()
+            .enumerate()
+            .map(|(i, mine)| {
+                let (spool, marker) = (spool.clone(), marker.clone());
+                std::thread::spawn(move || {
+                    // The first sender starts alone (it becomes the collector), the others come later.
+                    std::thread::sleep(std::time::Duration::from_millis(40 * i as u64));
+                    crate::resize_collect::gather(&spool, &marker, &mine, idle, max)
+                })
+            })
+            .collect();
+        let results: Vec<Option<Vec<PathBuf>>> = senders.into_iter().map(|h| h.join().unwrap()).collect();
+        let collectors: Vec<&Vec<PathBuf>> = results.iter().flatten().collect();
+        let want = vec![five[0].clone(), five[1].clone(), five[3].clone()];
+        t.check(
+            "Explorer multi-select: 3 processes give one collector with the merged list, no duplicates, no old leftovers",
+            collectors.len() == 1 && *collectors[0] == want && results[1].is_none() && results[2].is_none(),
+            format!("{:?}", results.iter().map(|r| r.as_ref().map(|v| v.len())).collect::<Vec<_>>()),
+        );
+        let left = std::fs::read_dir(&spool).map(|r| r.count()).unwrap_or(99);
+        t.check("Explorer multi-select: the spool folder is empty afterwards", left == 0, format!("{left} left"));
+        let again = crate::resize_collect::gather(&spool, &marker, &[five[2].clone()], std::time::Duration::from_millis(100), max);
+        t.check("Explorer multi-select: a later selection starts a new collection", again == Some(vec![five[2].clone()]), format!("{again:?}"));
     }
 
     // Background screenshot helper: markers and stop signal work between processes.
