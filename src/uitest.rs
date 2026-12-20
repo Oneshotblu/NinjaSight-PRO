@@ -725,8 +725,10 @@ pub fn run(dir: &Path) -> i32 {
         let mut a3b = App::with_ctx(egui::Context::default(), crate::parse_start(&args));
         a3b.recovery = None;
         check("Batch resize started with 2 of 5 files queues exactly those 2", a3b.batch.open && names(&a3b) == vec![five[1].clone(), five[3].clone()], format!("{:?}", names(&a3b)));
+        check("Batch resize started with 2 files has both selected", a3b.batch.selected.len() == 2 && a3b.batch.selected.contains(&0) && a3b.batch.selected.contains(&1), format!("{:?}", a3b.batch.selected));
         // The viewer's Batch resize with 2 pictures ticked in the image browser.
         a3b.batch.items.clear();
+        a3b.batch.selected.clear();
         a3b.folder_dir = Some(pick.clone());
         a3b.browser.selected.insert(five[0].clone());
         a3b.browser.selected.insert(five[4].clone());

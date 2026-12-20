@@ -113,6 +113,8 @@ pub struct BatchSettings {
     pub auto_orient: bool,
     pub threads: usize,
     pub watermark: crate::watermark::Watermark,
+    /// Second watermark, stamped after the first (old files have none: off).
+    pub watermark2: crate::watermark::Watermark,
     /// Give each output file the dates (created, modified, accessed) of its original.
     pub keep_dates: bool,
     /// Enlarge pictures with the local enhanced upscaler before resizing.
@@ -138,6 +140,7 @@ impl Default for BatchSettings {
             auto_orient: true,
             threads: 0,
             watermark: crate::watermark::Watermark::default(),
+            watermark2: crate::watermark::Watermark::second(),
             keep_dates: false,
             upscale: false,
             upscale_factor: 2.0,
@@ -336,6 +339,7 @@ pub struct Settings {
     pub resize_suffix: String,
     pub resize_dest: Option<PathBuf>,
     pub watermark: crate::watermark::Watermark,
+    pub watermark2: crate::watermark::Watermark,
     pub default_preset: String,
     pub user_presets: Vec<Preset>,
     pub batch: BatchSettings,
@@ -435,6 +439,7 @@ impl Default for Settings {
             resize_suffix: "_resized".into(),
             resize_dest: None,
             watermark: crate::watermark::Watermark::default(),
+            watermark2: crate::watermark::Watermark::second(),
             default_preset: "1920 x 1080".into(),
             user_presets: Vec::new(),
             batch: BatchSettings::default(),

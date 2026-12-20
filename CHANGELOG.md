@@ -2,6 +2,11 @@
 
 Version history of NinjaSight Pro, newest first; the setup and the update window read the "### New in X.Y.Z" sections below.
 
+### New in 1.3.7
+- Pictures sent to Batch resize (from Explorer or from the viewer's selection) are already selected in the list.
+- **Two watermarks at the same time:** Batch resize and the single Resize panel now have *Watermark 1* and *Watermark 2*, each with its own *Enabled* box and its own settings (text or picture, font, colour, size, position, opacity, rotation, shadow); the preview shows both and they are stamped one after the other. Saved settings and batch profiles keep working: the old watermark becomes Watermark 1, Watermark 2 starts off.
+- **Fixed:** the text watermark shadow now follows the letters (a soft drop shadow) instead of drawing a box behind the text.
+
 ### New in 1.3.6
 - **Burst screenshot mode:** switch it on in Settings › Screenshot › Burst mode (Ctrl+Shift+B, or *Burst screenshot* in the camera menu). Choose an area as for a normal screenshot, but on the live screen, so a video keeps playing; then every click inside the area saves a picture of it in the burst folder (the screenshot folder unless you pick another), numbered in click order. A thin frame outside the area and a small bar with the shot counter, *Change area* and *Stop* stay on screen; Esc, Stop or the shortcut again ends it.
 - **Fixed:** a video behind NinjaSight Pro without background froze — the transparent window no longer counts as covering for the browser (also while panning the picture), and the start-up flicker is gone.

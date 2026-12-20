@@ -119,7 +119,7 @@ pub fn process_one(s: &BatchSettings, item: &QueueItem, counter: usize) -> Resul
     let src_ext = imaging::ext_of(&item.path);
     let fmt = s.encode.format.resolve(&src_ext);
     let mut img = processed(s, decoded.image);
-    crate::watermark::apply(&mut img, &s.watermark);
+    crate::watermark::apply_both(&mut img, &s.watermark, &s.watermark2);
     let (w, h) = img.dimensions();
     let mut out = output_path(s, item, w, h, counter, fmt);
     let same_as_source = out == item.path;

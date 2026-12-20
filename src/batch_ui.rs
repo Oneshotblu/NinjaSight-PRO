@@ -124,6 +124,8 @@ impl BatchUi {
         }
         for n in new {
             if !self.items.iter().any(|i| i.path == n.path) {
+                // Files entering the queue start ticked, so they can be processed right away.
+                self.selected.insert(self.items.len());
                 self.items.push(n);
             }
         }
@@ -426,8 +428,8 @@ pub fn batch_window(app: &mut App, ctx: &egui::Context) {
                             ui.checkbox(&mut s.keep_dates, "Keep the original files' dates (created, modified)")
                                 .on_hover_text("Each new file gets the creation and modification dates of its original, so it sorts by date like the original");
                             ui.separator();
-                            ui.label(egui::RichText::new("Watermark").strong());
-                            crate::watermark::ui_with_fonts(ui, "batch-wm", &mut s.watermark, &mut app.s.font_usage);
+                            ui.label(egui::RichText::new("Watermarks").strong());
+                            crate::watermark::ui_both(ui, "batch-wm", &mut s.watermark, &mut s.watermark2, &mut app.s.font_usage);
                             ui.separator();
                             ui.label(egui::RichText::new("Destination").strong());
                             ui.radio_value(&mut s.output, OutputMode::SameFolder, "Same folder as the original (with naming pattern)");

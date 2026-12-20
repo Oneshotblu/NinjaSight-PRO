@@ -1056,6 +1056,56 @@ pub fn run(dir: &Path) -> i32 {
             t.check(&format!("watermark {}", pat.label()), changed > 50, format!("{changed} px"));
         }
 
+        // Text shadow follows the letters (white text with shadow on white: only the shadow shows).
+        {
+            use crate::watermark::{Watermark, apply, apply_both};
+            let white = image::RgbaImage::from_pixel(600, 300, image::Rgba([255, 255, 255, 255]));
+            let wm = Watermark { enabled: true, text: "I      I".into(), size_pct: 25.0, opacity: 1.0, anchor: 4, margin_pct: 0.0, shadow: true, ..Default::default() };
+            let mut ink = white.clone();
+            apply(&mut ink, &Watermark { color: [0, 0, 0, 255], shadow: false, ..wm.clone() });
+            let mut sh = white.clone();
+            apply(&mut sh, &wm);
+            // Stems of the two letters on the middle row (from the black, shadowless copy).
+            let dark: Vec<u32> = (0..600).filter(|&x| ink.get_pixel(x, 150).0[0] < 128).collect();
+            let (first_end, last_start) = (dark.iter().copied().take_while(|&x| x < 300).max().unwrap_or(0), dark.iter().copied().filter(|&x| x >= 300).min().unwrap_or(0));
+            let v = |x: u32, y: u32| sh.get_pixel(x, y).0[0];
+            t.check("watermark shadow: just right of a stroke is darker", first_end > 0 && v(first_end + 2, 150) < 255, format!("{} at x={}", v(first_end + 2, 150), first_end + 2));
+            t.check("watermark shadow: between the letters stays white", last_start > first_end + 40 && v((first_end + last_start) / 2, 150) == 255, format!("{}", v((first_end + last_start) / 2, 150)));
+            t.check("watermark shadow: outside the text stays white", v(0, 0) == 255 && v(599, 299) == 255 && v(5, 150) == 255, String::new());
+            let (mut n, mut x0, mut x1, mut y0, mut y1) = (0u32, 600u32, 0u32, 300u32, 0u32);
+            for (x, y, p) in sh.enumerate_pixels() {
+                if p.0[0] < 255 {
+                    (n, x0, x1, y0, y1) = (n + 1, x0.min(x), x1.max(x), y0.min(y), y1.max(y));
+                }
+            }
+            let area = ((x1 + 1).saturating_sub(x0) * (y1 + 1).saturating_sub(y0)).max(1);
+            t.check("watermark shadow is not a filled box", n > 100 && (n as f32) < area as f32 * 0.4, format!("{n} px of {area}"));
+
+            // Two watermarks at opposite corners both stamp their corner and nothing else.
+            let grey = image::RgbaImage::from_pixel(600, 300, image::Rgba([128, 128, 128, 255]));
+            let one = Watermark { enabled: true, color: [0, 0, 0, 255], anchor: 0, opacity: 1.0, shadow: false, ..Default::default() };
+            let two = Watermark { color: [255, 255, 255, 255], anchor: 8, ..one.clone() };
+            let mut img = grey.clone();
+            apply_both(&mut img, &one, &two);
+            let changed = |x0: u32, y0: u32, x1: u32, y1: u32| (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| img.get_pixel(x, y) != grey.get_pixel(x, y)).count();
+            let (tl, br, tr, bl) = (changed(0, 0, 300, 150), changed(300, 150, 600, 300), changed(300, 0, 600, 150), changed(0, 150, 300, 300));
+            t.check("two watermarks stamp both corners", tl > 20 && br > 20 && tr == 0 && bl == 0, format!("tl {tl} br {br} tr {tr} bl {bl}"));
+            // Look at it: both watermarks, text with shadow, on a coloured picture.
+            let mut look = image::RgbaImage::from_fn(600, 300, |x, y| image::Rgba([60 + (x / 4) as u8, 120, 200 - (y / 3) as u8, 255]));
+            let big = Watermark { size_pct: 12.0, opacity: 1.0, shadow: true, color: [255, 255, 255, 255], ..one.clone() };
+            apply_both(&mut look, &Watermark { text: "Studio One".into(), anchor: 8, ..big.clone() }, &Watermark { text: "Second mark".into(), color: [255, 230, 80, 255], ..big });
+            let _ = look.save(dir.join("watermark_both.png"));
+            let mut only_one = grey.clone();
+            apply_both(&mut only_one, &one, &Watermark { enabled: false, ..two.clone() });
+            t.check("a disabled second watermark stamps nothing", only_one.pixels().zip(img.pixels()).filter(|(a, b)| a != b).count() > 20 && (300..600).all(|x| (150..300).all(|y| only_one.get_pixel(x, y) == grey.get_pixel(x, y))), String::new());
+
+            // Old settings (one watermark) load as watermark 1; watermark 2 is off.
+            let old: crate::settings::Settings = serde_json::from_str(r#"{"watermark":{"enabled":true,"text":"Old"},"batch":{"watermark":{"enabled":true,"text":"OldB"}}}"#).unwrap();
+            t.check("old settings: watermark 1 kept, watermark 2 off", old.watermark.enabled && old.watermark.text == "Old" && !old.watermark2.enabled && old.batch.watermark.text == "OldB" && !old.batch.watermark2.enabled, String::new());
+            let prof: crate::settings::BatchProfile = serde_json::from_str(r#"{"name":"p","settings":{"watermark":{"enabled":true,"text":"P"}}}"#).unwrap();
+            t.check("old batch profile: watermark 1 kept, watermark 2 off", prof.settings.watermark.text == "P" && prof.settings.watermark.enabled && !prof.settings.watermark2.enabled, String::new());
+        }
+
         // Pen: normalize keeps the ends, vectorize keeps the shape with a clean curve.
         let wobbly: Vec<P> = (0..200).map(|i| P::new(i as f32, 50.0 + if i % 2 == 0 { 1.5 } else { -1.5 })).collect();
         let n = crate::annot::pen_normalize(&wobbly, 1.0);

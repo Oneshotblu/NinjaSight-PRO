@@ -357,8 +357,8 @@ pub fn resize_panel(app: &mut App, ui: &mut egui::Ui) {
                     ui.checkbox(&mut r.include_annotations, "Include annotations (flattened)");
                 }
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new("Watermark").strong());
-                crate::watermark::ui(ui, "single-wm", &mut app.s.watermark);
+                ui.label(egui::RichText::new("Watermarks").strong());
+                crate::watermark::ui_both(ui, "single-wm", &mut app.s.watermark, &mut app.s.watermark2, &mut app.s.font_usage);
                 let r = &mut app.resize;
                 let _ = changed;
 
@@ -501,7 +501,7 @@ fn save_resized_copy_to(app: &mut App, ctx: &egui::Context, out: std::path::Path
     let spec = r.spec.clone();
     let mut enc = r.enc.clone();
     enc.format = fmt;
-    let wm = app.s.watermark.clone();
+    let (wm, wm2) = (app.s.watermark.clone(), app.s.watermark2.clone());
     let meta = imaging::Metadata { exif: doc.exif.clone(), icc: doc.icc.clone(), keep_orientation_tag: false, source: None };
     app.spawn_task(ctx, "Saving resized copy…", move || {
         let base = if anns.iter().any(|a| a.visible) {
@@ -510,7 +510,7 @@ fn save_resized_copy_to(app: &mut App, ctx: &egui::Context, out: std::path::Path
             (*display).clone()
         };
         let mut img = imaging::apply_resize(&base, &spec);
-        crate::watermark::apply(&mut img, &wm);
+        crate::watermark::apply_both(&mut img, &wm, &wm2);
         match imaging::encode(&img, &enc, &meta).and_then(|b| imaging::write_atomic(&out, &b).map(|_| b.len())) {
             Ok(n) => TaskResult::Done {
                 msg: format!("Saved {} ({} × {}, {})", out.file_name().unwrap_or_default().to_string_lossy(), img.width(), img.height(), imaging::human_size(n as u64)),

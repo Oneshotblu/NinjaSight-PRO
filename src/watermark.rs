@@ -88,6 +88,13 @@ impl Default for Watermark {
     }
 }
 
+impl Watermark {
+    /// Defaults of the second watermark: top left, so it does not sit on the first one.
+    pub fn second() -> Self {
+        Self { anchor: 0, ..Self::default() }
+    }
+}
+
 /// Renders the watermark element (text or picture) as a premultiplied pixmap.
 fn element(wm: &Watermark, img_w: u32, img_h: u32) -> Option<Pixmap> {
     let short = img_w.min(img_h) as f32;
@@ -95,14 +102,15 @@ fn element(wm: &Watermark, img_w: u32, img_h: u32) -> Option<Pixmap> {
         WmKind::Text => {
             let text = if wm.text.trim().is_empty() { "© NinjaSight" } else { wm.text.as_str() };
             let size = (short * wm.size_pct / 100.0).max(6.0);
-            let mut st = Style { font: wm.font.clone(), bold: wm.bold, font_size: size, text_color: wm.color, text_bg: [0, 0, 0, 0], border: false, padding: size * 0.25, shadow: wm.shadow, align: TextAlign::Center, opacity: 1.0, ..Style::default() };
+            let mut st = Style { font: wm.font.clone(), bold: wm.bold, font_size: size, text_color: wm.color, text_bg: [0, 0, 0, 0], border: false, padding: size * 0.25, shadow: false, align: TextAlign::Center, opacity: 1.0, ..Style::default() };
             st.number = None;
             let font = crate::fonts::font(&wm.font, wm.bold, false)?;
             let lay = crate::fonts::layout(&font, size, text, f32::MAX / 4.0);
             let w = lay.max_width() + 2.0 * st.padding;
             let h = lay.height() + 2.0 * st.padding;
             let a = Annotation::new(0, Shape::Text { rect: R { x: 0.0, y: 0.0, w, h }, text: text.to_string() }, st);
-            crate::render::render_textlike(&a, 1.0).map(|s| s.pixmap)
+            let pm = crate::render::render_textlike(&a, 1.0)?.pixmap;
+            if wm.shadow { drop_shadow(pm, size) } else { Some(pm) }
         }
         WmKind::Image => {
             let p = wm.image.as_ref()?;
@@ -113,6 +121,67 @@ fn element(wm: &Watermark, img_w: u32, img_h: u32) -> Option<Pixmap> {
             crate::render::pixmap_from_rgba(&small)
         }
     }
+}
+
+/// Soft drop shadow shaped like the glyphs: the element's alpha, shifted down-right and
+/// blurred (both scale with `size`), drawn in black under it.
+/// shortcut: float mask of the whole element (up to ~8192 px wide), fine for text, tile it if pictures ever get a shadow.
+fn drop_shadow(el: Pixmap, size: f32) -> Option<Pixmap> {
+    let off = (size * 0.07).round().max(1.0) as usize;
+    let r = (size * 0.05).round().max(1.0) as usize;
+    let pad = off + 2 * r + 1;
+    let (ew, eh) = (el.width() as usize, el.height() as usize);
+    let (w, h) = (ew + 2 * pad, eh + 2 * pad);
+    let mut a = vec![0.0f32; w * h];
+    for y in 0..eh {
+        for x in 0..ew {
+            a[(y + pad + off) * w + x + pad + off] = el.data()[(y * ew + x) * 4 + 3] as f32 / 255.0;
+        }
+    }
+    let mut tmp = vec![0.0f32; w * h];
+    for _ in 0..2 {
+        box_blur(&a, &mut tmp, h, w, w, 1, r);
+        box_blur(&tmp, &mut a, w, h, 1, w, r);
+    }
+    let mut out = Pixmap::new(w as u32, h as u32)?;
+    let d = out.data_mut();
+    for (i, v) in a.iter().enumerate() {
+        d[i * 4 + 3] = (v.clamp(0.0, 1.0) * 0.65 * 255.0) as u8;
+    }
+    // Text over the shadow; the shadow is black, so only the alpha needs mixing (premultiplied).
+    for y in 0..eh {
+        for x in 0..ew {
+            let s = &el.data()[(y * ew + x) * 4..][..4];
+            let o = &mut d[((y + pad) * w + x + pad) * 4..][..4];
+            o[..3].copy_from_slice(&s[..3]);
+            o[3] = (s[3] as u32 + o[3] as u32 * (255 - s[3] as u32) / 255) as u8;
+        }
+    }
+    Some(out)
+}
+
+/// One running-sum box blur pass over `lines` lines of `len` values (zeros outside).
+fn box_blur(src: &[f32], dst: &mut [f32], lines: usize, len: usize, line_step: usize, step: usize, r: usize) {
+    let n = (2 * r + 1) as f32;
+    for l in 0..lines {
+        let at = |i: usize| l * line_step + i * step;
+        let mut sum: f32 = (0..=r.min(len - 1)).map(|i| src[at(i)]).sum();
+        for x in 0..len {
+            dst[at(x)] = sum / n;
+            if x + r + 1 < len {
+                sum += src[at(x + r + 1)];
+            }
+            if x >= r {
+                sum -= src[at(x - r)];
+            }
+        }
+    }
+}
+
+/// Stamps watermark 1, then watermark 2, onto `img` in place.
+pub fn apply_both(img: &mut RgbaImage, first: &Watermark, second: &Watermark) {
+    apply(img, first);
+    apply(img, second);
 }
 
 /// Stamps the watermark onto `img` in place.
@@ -183,7 +252,7 @@ pub fn apply(img: &mut RgbaImage, wm: &Watermark) {
 const PICK_REQUEST: &str = "watermark-pick-request";
 
 /// A watermark widget asked for a picture: choose it in the image browser and
-/// give it to the watermark of that widget ("batch-wm" = batch, else Resize).
+/// give it to that widget's watermark (id "batch-wm-1" / "batch-wm-2" = batch, else Resize).
 pub fn poll_pick_request(app: &mut crate::app::App, ctx: &eframe::egui::Context) {
     let key = eframe::egui::Id::unique(PICK_REQUEST);
     let Some(id) = ctx.data_mut(|d| d.remove_temp::<String>(key)) else { return };
@@ -193,27 +262,38 @@ pub fn poll_pick_request(app: &mut crate::app::App, ctx: &eframe::egui::Context)
         None,
         move |a, _, v| {
             if let Some(p) = v.into_iter().next() {
-                if id == "batch-wm" {
-                    a.batch.settings.watermark.image = Some(p);
-                } else {
-                    a.s.watermark.image = Some(p);
-                }
+                let (first, second) = if id.starts_with("batch-wm") { (&mut a.batch.settings.watermark, &mut a.batch.settings.watermark2) } else { (&mut a.s.watermark, &mut a.s.watermark2) };
+                (if id.ends_with("-2") { second } else { first }).image = Some(p);
             }
         },
     );
 }
 
-/// Settings widget. Returns true when something changed.
-pub fn ui(ui: &mut eframe::egui::Ui, id: &str, wm: &mut Watermark) -> bool {
-    let mut usage = std::collections::BTreeMap::new();
-    ui_with_fonts(ui, id, wm, &mut usage)
+/// Settings of both watermarks (a "Watermark 1 / Watermark 2" switch, each with its own
+/// "Enabled" box) and one preview showing both. The font picker counts usage (most used first).
+/// Returns true when something changed.
+pub fn ui_both(ui: &mut eframe::egui::Ui, id: &str, first: &mut Watermark, second: &mut Watermark, usage: &mut std::collections::BTreeMap<String, u32>) -> bool {
+    use eframe::egui;
+    let before = (first.clone(), second.clone());
+    let tab_id = egui::Id::unique(("wm-tab", id));
+    let mut tab: usize = ui.data(|d| d.get_temp(tab_id)).unwrap_or(0);
+    ui.horizontal(|ui| {
+        for (i, w) in [&*first, &*second].into_iter().enumerate() {
+            ui.selectable_value(&mut tab, i, format!("Watermark {}{}", i + 1, if w.enabled { " (on)" } else { "" }));
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(tab_id, tab));
+    settings_ui(ui, &format!("{id}-{}", tab + 1), if tab == 0 { &mut *first } else { &mut *second }, usage);
+    if first.enabled || second.enabled {
+        preview_ui(ui, id, first, second);
+    }
+    (first.clone(), second.clone()) != before
 }
 
-/// Settings widget with the font picker counting usage (most used fonts first).
-pub fn ui_with_fonts(ui: &mut eframe::egui::Ui, id: &str, wm: &mut Watermark, usage: &mut std::collections::BTreeMap<String, u32>) -> bool {
+/// Settings of one watermark (no preview).
+fn settings_ui(ui: &mut eframe::egui::Ui, id: &str, wm: &mut Watermark, usage: &mut std::collections::BTreeMap<String, u32>) {
     use eframe::egui;
-    let before = wm.clone();
-    ui.checkbox(&mut wm.enabled, "Add a watermark");
+    ui.checkbox(&mut wm.enabled, "Enabled");
     if wm.enabled {
         egui::Grid::new(id).num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             ui.label("Type");
@@ -291,9 +371,7 @@ pub fn ui_with_fonts(ui: &mut eframe::egui::Ui, id: &str, wm: &mut Watermark, us
             ui.add(egui::Slider::new(&mut wm.rotation, -90.0..=90.0).suffix("°"));
             ui.end_row();
         });
-        preview_ui(ui, id, wm);
     }
-    *wm != before
 }
 
 /// A sample picture (sky, hills and ground) used to preview the watermark.
@@ -328,16 +406,16 @@ fn sample_picture(w: u32, h: u32) -> RgbaImage {
 }
 
 /// Example of the watermark on a sample picture, redrawn when a setting changes.
-fn preview_ui(ui: &mut eframe::egui::Ui, id: &str, wm: &Watermark) {
+fn preview_ui(ui: &mut eframe::egui::Ui, id: &str, first: &Watermark, second: &Watermark) {
     use eframe::egui;
-    let key = serde_json::to_string(wm).unwrap_or_default();
+    let key = serde_json::to_string(&(first, second)).unwrap_or_default();
     let store = egui::Id::unique(("wm-preview", id));
     let cached: Option<(String, egui::TextureHandle)> = ui.data(|d| d.get_temp(store));
     let tex = match cached {
         Some((k, t)) if k == key => t,
         _ => {
             let mut img = sample_picture(480, 300);
-            apply(&mut img, wm);
+            apply_both(&mut img, first, second);
             let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
             let t = ui.ctx().load_texture(format!("wm-preview-{id}"), ci, egui::TextureOptions::LINEAR);
             ui.data_mut(|d| d.insert_temp(store, (key, t.clone())));
