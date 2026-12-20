@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const TILE: u32 = 4096;
+const LOADER_THREADS: usize = 2;
 
 pub fn tex_options() -> TextureOptions {
     TextureOptions { mipmap_mode: Some(egui::TextureFilter::Linear), ..TextureOptions::LINEAR }
@@ -66,16 +67,67 @@ struct Request {
     frame: usize,
     prefetch: bool,
     as_project_of: Option<PathBuf>,
+    queued: std::time::Instant,
 }
 
 pub struct Loader {
     tx: Sender<Request>,
+    tx_pref: Sender<Request>,
+    latest: Arc<AtomicU64>,
     pub rx: Receiver<LoadOutcome>,
     next_id: u64,
     pub current: Option<u64>,
     pub cache: HashMap<PathBuf, Box<Loaded>>,
-    cache_order: Vec<PathBuf>,
     pending_prefetch: Vec<PathBuf>,
+    /// Pictures worth decoding right now; the loader thread skips other prefetches.
+    wanted: Arc<Mutex<Vec<PathBuf>>>,
+    /// Browsing direction (sign of the last navigation), forward by default.
+    pub forward: bool,
+    /// The wide window (3 before and after) is in use because browsing stopped.
+    pub wide: bool,
+    /// Egui time when the current picture opened (None until the next frame stamps it).
+    pub last_nav: Option<f64>,
+}
+
+/// Pictures to prepare around index `i` of `n`: nearest first, browsing direction first.
+/// While browsing: 2 ahead in the browsing direction and 1 behind (the picture just left is
+/// normally kept as it is, see `Loader::stash`); once idle: 3 on each side. Wraps around, no duplicates, never `i`.
+pub fn wanted_window(i: usize, n: usize, forward: bool, idle: bool) -> Vec<usize> {
+    let mut v = Vec::new();
+    if n < 2 || i >= n {
+        return v;
+    }
+    for k in 1..=if idle { 3 } else { 2 } {
+        let (a, b) = ((i + k) % n, (i + n - k % n) % n);
+        for (j, ahead) in if forward { [(a, true), (b, false)] } else { [(b, true), (a, false)] } {
+            if (idle || ahead || k == 1) && j != i && !v.contains(&j) {
+                v.push(j);
+            }
+        }
+    }
+    v
+}
+
+/// How many of the pictures (sizes in bytes, nearest first) fit in `budget`: the farthest are
+/// dropped first and the nearest one always stays.
+pub fn budget_keep_count(sizes: &[u64], budget: u64) -> usize {
+    let mut n = sizes.len();
+    while n > 1 && sizes[..n].iter().sum::<u64>() > budget {
+        n -= 1;
+    }
+    n
+}
+
+/// Memory for prefetched pictures. shortcut: fixed 1 GB, because GlobalMemoryStatusEx needs the
+/// windows-sys feature Win32_System_SystemInformation (not enabled); upgrade: min(1.5 GB, 25 % of free RAM).
+pub fn memory_budget() -> u64 {
+    1 << 30
+}
+
+/// Decoded pixels + their GPU copy + the file bytes kept for saving.
+fn loaded_bytes(l: &Loaded) -> u64 {
+    let px = l.doc.display.width() as u64 * l.doc.display.height() as u64 * 4;
+    px * 2 + l.doc.original_bytes.len() as u64
 }
 
 pub fn load_document(path: &Path, frame: usize, as_project_of: Option<&Path>) -> Result<Document, String> {
@@ -97,55 +149,65 @@ pub fn load_document(path: &Path, frame: usize, as_project_of: Option<&Path>) ->
 
 impl Loader {
     pub fn new(ctx: egui::Context) -> Loader {
-        let (tx, rx_req) = unbounded::<Request>();
+        let (tx, rx_main) = unbounded::<Request>();
+        let (tx_pref, rx_pref) = unbounded::<Request>();
         let (tx_out, rx) = unbounded::<LoadOutcome>();
-        std::thread::Builder::new()
-            .name("loader".into())
-            .spawn(move || {
-                let mut queue: std::collections::VecDeque<Request> = std::collections::VecDeque::new();
-                loop {
-                    if queue.is_empty() {
-                        match rx_req.recv() {
-                            Ok(r) => queue.push_back(r),
-                            Err(_) => return,
-                        }
+        let wanted = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+        let latest = Arc::new(AtomicU64::new(0));
+        // Two workers: the picture asked for never waits behind a single running prefetch, and the neighbours are prepared side by side.
+        for n in 0..LOADER_THREADS {
+            let (rx_main, rx_pref, tx_out, wanted, latest, ctx) = (rx_main.clone(), rx_pref.clone(), tx_out.clone(), wanted.clone(), latest.clone(), ctx.clone());
+            std::thread::Builder::new()
+                .name(format!("loader-{n}"))
+                .spawn(move || loop {
+                    // The picture asked for goes first; prefetches follow.
+                    let r = match rx_main.try_recv() {
+                        Ok(r) => r,
+                        Err(_) => crossbeam_channel::select_biased! {
+                            recv(rx_main) -> r => match r { Ok(r) => r, Err(_) => return },
+                            recv(rx_pref) -> r => match r { Ok(r) => r, Err(_) => return },
+                        },
+                    };
+                    // Only the latest request for a picture counts (an older one was overtaken by the person's next move).
+                    if !r.prefetch && latest.load(Ordering::SeqCst) != r.id {
+                        continue;
                     }
-                    // Latest main request wins and goes first; prefetches follow.
-                    while let Ok(r) = rx_req.try_recv() {
-                        queue.push_back(r);
-                    }
-                    if let Some(i) = queue.iter().rposition(|r| !r.prefetch) {
-                        let main = queue.remove(i).unwrap();
-                        queue.retain(|r| r.prefetch);
-                        queue.push_front(main);
-                    }
-                    let Some(r) = queue.pop_front() else { continue };
-                    {
-                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            load_document(&r.path, r.frame, r.as_project_of.as_deref())
-                        }));
-                        let out = match res {
-                            Ok(Ok(doc)) => {
-                                let tex = upload(&ctx, &doc.display, &r.path.display().to_string(), doc.image_version);
-                                LoadOutcome::Ok { id: r.id, path: r.path.clone(), loaded: Box::new(Loaded { doc: Box::new(doc), tex }), prefetch: r.prefetch }
-                            }
-                            Ok(Err(e)) => LoadOutcome::Err { id: r.id, path: r.path.clone(), error: e, prefetch: r.prefetch },
-                            Err(_) => LoadOutcome::Err {
-                                id: r.id,
-                                path: r.path.clone(),
-                                error: "The picture could not be decoded (internal decoder error). The file may be damaged.".into(),
-                                prefetch: r.prefetch,
-                            },
-                        };
-                        if tx_out.send(out).is_err() {
+                    // Stale prefetch (the person moved on): skip it before decoding; the empty error is ignored.
+                    if r.prefetch && !wanted.lock().map(|w| w.contains(&r.path)).unwrap_or(true) {
+                        if tx_out.send(LoadOutcome::Err { id: r.id, path: r.path, error: String::new(), prefetch: true }).is_err() {
                             return;
                         }
                         ctx.request_repaint();
+                        continue;
                     }
-                }
-            })
-            .ok();
-        Loader { tx, rx, next_id: 1, current: None, cache: HashMap::new(), cache_order: Vec::new(), pending_prefetch: Vec::new() }
+                    let started = std::time::Instant::now();
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load_document(&r.path, r.frame, r.as_project_of.as_deref())));
+                    let decoded = started.elapsed();
+                    let out = match res {
+                        Ok(Ok(doc)) => {
+                            let t_up = std::time::Instant::now();
+                            let tex = upload(&ctx, &doc.display, &r.path.display().to_string(), doc.image_version);
+                            if crate::bench::enabled() {
+                                crate::bench::log_job(&r.path, r.prefetch, r.queued, started, decoded, t_up.elapsed());
+                            }
+                            LoadOutcome::Ok { id: r.id, path: r.path.clone(), loaded: Box::new(Loaded { doc: Box::new(doc), tex }), prefetch: r.prefetch }
+                        }
+                        Ok(Err(e)) => LoadOutcome::Err { id: r.id, path: r.path.clone(), error: e, prefetch: r.prefetch },
+                        Err(_) => LoadOutcome::Err {
+                            id: r.id,
+                            path: r.path.clone(),
+                            error: "The picture could not be decoded (internal decoder error). The file may be damaged.".into(),
+                            prefetch: r.prefetch,
+                        },
+                    };
+                    if tx_out.send(out).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
+                })
+                .ok();
+        }
+        Loader { tx, tx_pref, latest, rx, next_id: 1, current: None, cache: HashMap::new(), pending_prefetch: Vec::new(), wanted, forward: true, wide: false, last_nav: None }
     }
 
     pub fn request(&mut self, path: &Path, frame: usize) -> u64 {
@@ -156,19 +218,45 @@ impl Loader {
         let id = self.next_id;
         self.next_id += 1;
         self.current = Some(id);
-        let _ = self.tx.send(Request { id, path: path.to_path_buf(), frame, prefetch: false, as_project_of });
+        self.latest.store(id, Ordering::SeqCst);
+        let _ = self.tx.send(Request { id, path: path.to_path_buf(), frame, prefetch: false, as_project_of, queued: std::time::Instant::now() });
         id
     }
 
     pub fn take_cached(&mut self, path: &Path) -> Option<Box<Loaded>> {
-        self.cache_order.retain(|p| p != path);
         self.cache.remove(path)
     }
 
+    /// The picture is being prepared in the background (queued or decoding).
+    pub fn is_pending(&self, path: &Path) -> bool {
+        self.pending_prefetch.iter().any(|p| p == path)
+    }
+
+    /// The picture just left, still decoded and uploaded: kept so going back costs nothing
+    /// (only when nothing was changed in it; the memory budget is applied by the next `trim`).
+    pub fn stash(&mut self, doc: Box<Document>, tex: ImageTex) {
+        let untouched = doc.image_version == 1 && tex.version == 1 && !doc.dirty && doc.undo.is_empty() && doc.annotations.is_empty() && doc.groups.is_empty()
+            && doc.rotation == 0 && !doc.asset_dirty && doc.project_path.is_none() && doc.frame == 0 && doc.warnings.is_empty();
+        if let (true, Some(p)) = (untouched, doc.path.clone()) {
+            self.cache.insert(p, Box::new(Loaded { doc, tex }));
+        }
+    }
+
+    pub fn set_wanted(&self, paths: &[PathBuf]) {
+        if let Ok(mut w) = self.wanted.lock() {
+            *w = paths.to_vec();
+        }
+    }
+
     pub fn prefetch(&mut self, paths: &[PathBuf]) {
-        for p in paths {
+        let used: u64 = self.cache.values().map(|l| loaded_bytes(l)).sum();
+        for (n, p) in paths.iter().enumerate() {
             if self.cache.contains_key(p) || self.pending_prefetch.contains(p) || imaging::is_project_path(p) {
                 continue;
+            }
+            // Already at the memory limit: only the nearest picture is still worth decoding.
+            if n > 0 && used >= memory_budget() {
+                break;
             }
             // Skip very large files to keep memory low.
             if std::fs::metadata(p).map(|m| m.len() > 60 * 1024 * 1024).unwrap_or(true) {
@@ -177,7 +265,7 @@ impl Loader {
             self.pending_prefetch.push(p.clone());
             let id = self.next_id;
             self.next_id += 1;
-            let _ = self.tx.send(Request { id, path: p.clone(), frame: 0, prefetch: true, as_project_of: None });
+            let _ = self.tx_pref.send(Request { id, path: p.clone(), frame: 0, prefetch: true, as_project_of: None, queued: std::time::Instant::now() });
         }
     }
 
@@ -186,11 +274,16 @@ impl Loader {
         if !keep.contains(&path) {
             return;
         }
-        self.cache.insert(path.clone(), l);
-        self.cache_order.push(path);
-        while self.cache_order.len() > 2 {
-            let old = self.cache_order.remove(0);
-            self.cache.remove(&old);
+        self.cache.insert(path, l);
+        self.trim(keep);
+    }
+
+    /// Drops pictures outside `keep` (nearest first), then the farthest ones while over the memory budget.
+    pub fn trim(&mut self, keep: &[PathBuf]) {
+        self.cache.retain(|p, _| keep.contains(p));
+        let sizes: Vec<u64> = keep.iter().map(|p| self.cache.get(p).map(|l| loaded_bytes(l)).unwrap_or(0)).collect();
+        for p in &keep[budget_keep_count(&sizes, memory_budget())..] {
+            self.cache.remove(p);
         }
     }
 
@@ -200,7 +293,6 @@ impl Loader {
 
     pub fn clear_cache(&mut self) {
         self.cache.clear();
-        self.cache_order.clear();
     }
 }
 

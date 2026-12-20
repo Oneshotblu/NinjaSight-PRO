@@ -638,7 +638,9 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         crate::winsys::set_main_window(frame);
+        self.bench_begin(ui.ctx());
         self.frame_ui(ui);
+        self.bench_end();
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

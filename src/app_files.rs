@@ -169,13 +169,25 @@ impl App {
             }
         }
         self.current = Some(path.clone());
-        if let Some(l) = self.loader.take_cached(&path) {
+        let cached = self.loader.take_cached(&path);
+        self.bench_opened(&path, cached.is_some());
+        if let Some(l) = cached {
             self.install_loaded(l);
             self.loading = None;
             self.after_open();
         } else {
             self.loading = Some(path.clone());
-            self.loader.request(&path, 0);
+            // Cancel prefetches for pictures around the previous one before the new one is requested.
+            self.loader.wide = false;
+            let mut w = self.wanted(false);
+            if self.loader.is_pending(&path) {
+                // Already being prepared as a neighbour: wait for that one (poll_loader) instead of decoding it twice.
+                w.insert(0, path.clone());
+                self.loader.set_wanted(&w);
+            } else {
+                self.loader.set_wanted(&w);
+                self.loader.request(&path, 0);
+            }
         }
     }
 
@@ -283,14 +295,27 @@ impl App {
     }
 
     fn install_loaded(&mut self, l: Box<services::Loaded>) {
+        let t = std::time::Instant::now();
         let l = *l;
+        if let (Some(old), Some(tex)) = (self.doc.take(), self.tex.take()) {
+            if old.path != l.doc.path {
+                self.loader.stash(old, tex);
+            }
+        }
         self.doc = Some(l.doc);
         self.tex = Some(l.tex);
         self.pending_fit = true;
         self.view.fit = true;
+        self.bench_installed(t);
     }
 
     fn after_open(&mut self) {
+        let t = std::time::Instant::now();
+        self.after_open_inner();
+        self.bench_after(t.elapsed());
+    }
+
+    fn after_open_inner(&mut self) {
         if let Some(p) = self.current.clone() {
             if self.screenshot.is_none() {
                 self.s.push_recent(&p);
@@ -314,22 +339,29 @@ impl App {
             crate::edit::demo_crop_loupe(self);
         }
         self.resize.on_doc_changed(self.doc.as_deref(), &self.s);
-        let mut nb = self.neighbours();
-        // Memory: a 24 MP photo takes ~100 MB, so prefetch only the next one when the current is huge.
-        if self.doc.as_ref().map(|d| d.display.width() as u64 * d.display.height() as u64 > 12_000_000).unwrap_or(false) {
-            nb.truncate(1);
-        }
-        self.loader.prefetch(&nb);
+        // A new picture: back to the small window; the wide one comes after 2 idle seconds (poll_loader).
+        self.loader.wide = false;
+        self.loader.last_nav = None;
+        let w = self.wanted(false);
+        self.loader.set_wanted(&w);
+        self.loader.prefetch(&w);
+        let keep = self.wanted(true);
+        self.loader.trim(&keep);
     }
 
     pub fn poll_loader(&mut self, ctx: &egui::Context) {
         while let Ok(out) = self.loader.rx.try_recv() {
             match out {
                 LoadOutcome::Ok { id, path, loaded, prefetch } => {
-                    if prefetch {
-                        let keep = self.neighbours();
+                    // A neighbour prepared in the background that is the picture now being waited for.
+                    let awaited = prefetch && self.loading.as_ref() == Some(&path);
+                    if awaited {
+                        self.loader.prefetch_failed(&path);
+                    }
+                    if prefetch && !awaited {
+                        let keep = self.wanted(true);
                         self.loader.store_prefetched(path, loaded, &keep);
-                    } else if Some(id) == self.loader.current {
+                    } else if awaited || Some(id) == self.loader.current {
                         self.install_loaded(loaded);
                         self.loading = None;
                         self.load_error = None;
@@ -340,6 +372,10 @@ impl App {
                 LoadOutcome::Err { id, path, error, prefetch } => {
                     if prefetch {
                         self.loader.prefetch_failed(&path);
+                        // Skipped or failed while it was awaited: load it as the picture asked for.
+                        if self.loading.as_ref() == Some(&path) {
+                            self.loader.request(&path, 0);
+                        }
                     } else if Some(id) == self.loader.current {
                         self.loading = None;
                         self.doc = None;
@@ -351,6 +387,19 @@ impl App {
                 }
             }
         }
+        // Browsing stopped for 2 s: widen to 3 pictures before and after (a repaint is requested for that moment).
+        if !self.loader.wide && self.loading.is_none() && self.doc.is_some() {
+            let now = Self::now(ctx);
+            let rest = *self.loader.last_nav.get_or_insert(now) + 2.0 - now;
+            if rest > 0.0 {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(rest));
+            } else {
+                self.loader.wide = true;
+                let w = self.wanted(true);
+                self.loader.set_wanted(&w);
+                self.loader.prefetch(&w);
+            }
+        }
     }
 
     pub fn index(&self) -> Option<usize> {
@@ -358,16 +407,11 @@ impl App {
         self.folder.iter().position(|e| &e.path == c)
     }
 
-    fn neighbours(&self) -> Vec<PathBuf> {
-        let mut v = Vec::new();
-        if let Some(i) = self.index() {
-            let n = self.folder.len();
-            if n > 1 {
-                v.push(self.folder[(i + 1) % n].path.clone());
-                v.push(self.folder[(i + n - 1) % n].path.clone());
-            }
-        }
-        v
+    /// Pictures around the current one, nearest first in the browsing direction:
+    /// the small window while browsing (`idle` false), the wide one once idle (also what stays cached).
+    fn wanted(&self, idle: bool) -> Vec<PathBuf> {
+        let Some(i) = self.index() else { return Vec::new() };
+        services::wanted_window(i, self.folder.len(), self.loader.forward, idle).into_iter().map(|k| self.folder[k].path.clone()).collect()
     }
 
     pub fn navigate(&mut self, ctx: &egui::Context, delta: i64) {
@@ -380,11 +424,13 @@ impl App {
         if j == i {
             return;
         }
+        self.loader.forward = delta >= 0;
         self.guarded(ctx, Pending::Navigate(j as usize));
     }
 
     pub fn navigate_to(&mut self, ctx: &egui::Context, idx: usize) {
         if Some(idx) != self.index() {
+            self.loader.forward = self.index().is_none_or(|i| idx > i);
             self.guarded(ctx, Pending::Navigate(idx));
         }
     }

@@ -2,6 +2,11 @@
 
 Version history of NinjaSight Pro, newest first; the setup and the update window read the "### New in X.Y.Z" sections below.
 
+### New in 1.3.8
+- **Collage, Row and Column:** zoom and move each picture inside its cell here too (wheel to zoom, drag to move, double-click to reset, Ctrl+drag to swap).
+- **Faster browsing:** the next picture is prepared at once, and when you stop for 2 seconds the 3 pictures before and after are prepared too, within a memory limit.
+- **Quick browsing keeps up:** the picture you just left stays ready (going back is instant), the next two pictures are prepared side by side, and a picture you reach while it is still being prepared is no longer decoded twice.
+
 ### New in 1.3.7
 - Pictures sent to Batch resize (from Explorer or from the viewer's selection) are already selected in the list.
 - **Two watermarks at the same time:** Batch resize and the single Resize panel now have *Watermark 1* and *Watermark 2*, each with its own *Enabled* box and its own settings (text or picture, font, colour, size, position, opacity, rotation, shadow); the preview shows both and they are stamped one after the other. Saved settings and batch profiles keep working: the old watermark becomes Watermark 1, Watermark 2 starts off.

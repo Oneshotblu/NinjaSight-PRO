@@ -109,6 +109,11 @@ pub fn fill_crop_uv(a_img: f32, a_box: f32, zoom: f32, center: Pos2) -> Rect {
     Rect::from_min_size(pos2(min_x, min_y), vec2(w, h))
 }
 
+/// True when each picture can be zoomed/panned inside its cell (Grid "Fill", Row, Column).
+fn zoomable_cells(o: &CollageOpts) -> bool {
+    matches!(o.layout, Layout::Row | Layout::Column) || (o.layout == Layout::Grid && o.fill_cells)
+}
+
 /// Crops `img` to the normalised rectangle `uv`.
 fn crop_uv(img: &RgbaImage, uv: Rect) -> RgbaImage {
     let (w, h) = (img.width() as f32, img.height() as f32);
@@ -488,7 +493,7 @@ fn collage_window(app: &mut App, ctx: &egui::Context) {
                 let pointer = ui.ctx().pointer_interact_pos();
                 let mut hover_target: Option<usize> = None;
                 let mut drop: Option<(usize, usize)> = None;
-                let fill = o.layout == Layout::Grid && o.fill_cells;
+                let fill = zoomable_cells(&o);
                 for (n, (b, &li)) in boxes.iter().zip(idxs.iter()).enumerate() {
                     let br = Rect::from_min_size(r.min + b.min.to_vec2() * k, b.size() * k);
                     let s = &sl.list[li];
@@ -809,8 +814,10 @@ pub fn compose(imgs: &[RgbaImage], items: &[(f32, Option<Rect>)], crops: &[(Pos2
     let mut canvas = RgbaImage::from_pixel(cw, ch, image::Rgba([bg[0], bg[1], bg[2], 255]));
     for (i, (img, b)) in imgs.iter().zip(boxes.iter()).enumerate() {
         let (bw, bh) = ((b.width().round() as u32).max(1), (b.height().round() as u32).max(1));
-        let (tile, x, y) = if o.layout == Layout::Grid && o.fill_cells {
-            let (center, zoom) = crops.get(i).copied().unwrap_or((pos2(0.5, 0.5), 1.0));
+        let (center, zoom) = crops.get(i).copied().unwrap_or((pos2(0.5, 0.5), 1.0));
+        // Row/Column cells already have the picture's aspect: at zoom 1 keep the plain fit (same pixels as before).
+        let crop_cell = if matches!(o.layout, Layout::Row | Layout::Column) { zoom > 1.0 } else { zoomable_cells(o) };
+        let (tile, x, y) = if crop_cell {
             let (sw, sh) = (img.width() as f32, img.height() as f32);
             let uv = fill_crop_uv(sw / sh.max(1.0), bw as f32 / bh as f32, zoom, center);
             let x0 = (uv.min.x * sw).round().clamp(0.0, sw - 1.0);

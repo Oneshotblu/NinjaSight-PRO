@@ -365,6 +365,41 @@ pub fn run(dir: &Path) -> i32 {
             moved.dimensions() == centered.dimensions() && moved.as_raw() != centered.as_raw(),
             format!("{:?}", moved.dimensions()),
         );
+        // Row/Column: zoom 1 equals the plain fit; zoom 2 changes picture 1's cell only.
+        let two = vec![img.clone(), flat.clone()];
+        let items2: Vec<(f32, Option<eframe::egui::Rect>)> = two.iter().map(|i| (i.height() as f32 / i.width() as f32, None)).collect();
+        for (layout, name) in [(Layout::Row, "row"), (Layout::Column, "column")] {
+            let o = CollageOpts { layout, width: 1200, ..Default::default() };
+            let g = o.gap as f32;
+            // Picture 1's cell, same formulas as the layout: (x0, y0, x1, y1).
+            let cell = if layout == Layout::Row {
+                let h = (1200.0 - g * 3.0) / items2.iter().map(|i| 1.0 / i.0).sum::<f32>();
+                (g, g, g + h / items2[0].0, g + h)
+            } else {
+                let w = 1200.0 - 2.0 * g;
+                (g, g, g + w, g + w * items2[0].0)
+            };
+            let base = compose(&two, &items2, &[(pos2(0.5, 0.5), 1.0); 2], &o);
+            let zoomed = compose(&two, &items2, &[(pos2(0.25, 0.5), 2.0), (pos2(0.5, 0.5), 1.0)], &o);
+            let z1 = compose(&two, &items2, &[(pos2(0.25, 0.5), 1.0), (pos2(0.5, 0.5), 1.0)], &o);
+            t.check(&format!("collage {name} zoom 1 unchanged"), z1.as_raw() == base.as_raw(), String::new());
+            let (mut inside, mut outside) = (false, false);
+            for (x, y, p) in base.enumerate_pixels() {
+                if zoomed.get_pixel(x, y) != p {
+                    let (fx, fy) = (x as f32, y as f32);
+                    if fx >= cell.0 - 1.0 && fx <= cell.2 + 1.0 && fy >= cell.1 - 1.0 && fy <= cell.3 + 1.0 {
+                        inside = true;
+                    } else {
+                        outside = true;
+                    }
+                }
+            }
+            t.check(
+                &format!("collage {name} zoom changes picture 1 cell only"),
+                base.dimensions() == zoomed.dimensions() && inside && !outside,
+                format!("inside {inside} outside {outside} cell {cell:?}"),
+            );
+        }
     }
     // Photo corrections (Edit mode).
     {
@@ -1577,6 +1612,21 @@ pub fn run(dir: &Path) -> i32 {
         let dnum = d.as_ref().map(|(n, _)| *n);
         t.check("instance numbers: releasing 2 makes it the next claim", dnum == Some(2), format!("{dnum:?}"));
         drop((a, c, d));
+    }
+
+    // Picture prefetch: wanted window around the current picture and the memory budget.
+    {
+        use crate::services::{budget_keep_count, wanted_window};
+        let w = |i, n, f, idle| wanted_window(i, n, f, idle);
+        t.check("prefetch window idle forward 5 of 20", w(5, 20, true, true) == [6, 4, 7, 3, 8, 2], format!("{:?}", w(5, 20, true, true)));
+        t.check("prefetch window idle backward 5 of 20", w(5, 20, false, true) == [4, 6, 3, 7, 2, 8], format!("{:?}", w(5, 20, false, true)));
+        t.check("prefetch window while browsing is next, previous, then the one after next", w(5, 20, true, false) == [6, 4, 7] && w(5, 20, false, false) == [4, 6, 3] && w(0, 3, true, false) == [1, 2], String::new());
+        t.check("prefetch window wraps at index 0 of 5", w(0, 5, true, true) == [1, 4, 2, 3], format!("{:?}", w(0, 5, true, true)));
+        t.check("prefetch window in a 3-picture folder has no duplicates and no current", w(0, 3, true, true) == [1, 2] && w(1, 3, false, true) == [0, 2] && w(2, 3, true, true) == [0, 1], String::new());
+        t.check("prefetch window in tiny folders", w(0, 1, true, true).is_empty() && w(0, 2, true, true) == [1] && w(0, 0, true, true).is_empty(), String::new());
+        t.check("budget keeps all that fit", budget_keep_count(&[100, 200, 300], 600) == 3, String::new());
+        t.check("budget drops the farthest first", budget_keep_count(&[100, 200, 300, 400], 650) == 3 && budget_keep_count(&[100, 200, 300, 400], 350) == 2, String::new());
+        t.check("budget never drops the nearest picture", budget_keep_count(&[900, 100], 50) == 1 && budget_keep_count(&[0, 900, 100], 50) == 1, String::new());
     }
 
     println!("\n{} passed, {} failed", t.pass, t.fail);

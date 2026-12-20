@@ -401,6 +401,8 @@ pub struct App {
     /// Diagnostic: frames drawn while idle (NINJASIGHT_IDLE_PROBE).
     pub idle_probe: Option<crate::app_frame::IdleProbe>,
     pub drop_hover: bool,
+    /// Developer benchmark of browsing (`--bench-browse`).
+    pub bench: Option<crate::bench::Bench>,
 }
 
 fn inbox_dir() -> PathBuf {
@@ -638,7 +640,10 @@ impl App {
             demo_crop_loupe: false,
             idle_probe: None,
             drop_hover: false,
+            bench: crate::bench::CONFIG.get().map(|(_, r, iv)| crate::bench::Bench::new(r.clone(), *iv)),
         };
+        // The benchmark never writes the person's settings.
+        app.ui_test |= app.bench.is_some();
         // The window asked for with --show works on the files itself (they are not opened in the viewer).
         let mut only_window = false;
         if let Some(w) = opts.show.clone() {

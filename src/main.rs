@@ -10,6 +10,7 @@ mod app_files;
 mod app_frame;
 mod batch;
 mod batch_ui;
+mod bench;
 mod browser;
 mod burst;
 mod canvas;
@@ -110,6 +111,16 @@ pub fn parse_start(args: &[std::ffi::OsString]) -> app::StartOptions {
                 i += 1;
             }
             "--new-window" => {}
+            // Developer benchmark: --bench-browse <folder> [report.txt] [ms between pictures, default 700]
+            "--bench-browse" => {
+                if let Some(f) = args.get(i + 1) {
+                    let report = args.get(i + 2).filter(|r| !r.to_string_lossy().starts_with("--")).map(PathBuf::from);
+                    let iv = args.get(i + 3).and_then(|v| v.to_string_lossy().parse::<f64>().ok()).unwrap_or(700.0);
+                    i += 1 + report.is_some() as usize + (report.is_some() && args.get(i + 3).is_some()) as usize;
+                    let _ = bench::CONFIG.set((PathBuf::from(f), report.unwrap_or_else(|| std::env::temp_dir().join("nsp-bench.txt")), iv / 1000.0));
+                    opts.files.push(PathBuf::from(f));
+                }
+            }
             s if s.starts_with("--") => {}
             _ => opts.files.push(PathBuf::from(&args[i])),
         }
