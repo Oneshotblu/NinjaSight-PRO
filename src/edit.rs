@@ -983,6 +983,32 @@ pub fn picture_to_save(base: &RgbaImage, anns: &[Annotation], include_annotation
     }
 }
 
+/// Picture the save buttons write: pending adjustments, then annotations per the setting (photo effects always).
+fn render_for_save(display: &Arc<RgbaImage>, anns: &[Annotation], include: bool, adj: &Adjust) -> RgbaImage {
+    let base = if adj.is_identity() { display.clone() } else { Arc::new(adj.apply(display)) };
+    picture_to_save(&base, anns, include)
+}
+
+/// Border of the "Overwrite original" buttons: red, faded while disabled.
+fn overwrite_stroke(enabled: bool) -> Stroke {
+    Stroke::new(1.5, Color32::from_rgba_unmultiplied(220, 60, 60, if enabled { 255 } else { 110 }))
+}
+
+/// Puts the edited picture on the clipboard (same pixels as "Save a copy"); no file is written.
+fn save_to_clipboard(app: &mut App, ctx: &egui::Context) {
+    let Some(d) = app.doc.as_ref() else { return };
+    let include = app.s.include_annotations && d.annotations.iter().any(|a| a.visible);
+    let display = d.display.clone();
+    let anns = d.annotations.clone();
+    let adj = app.edit.adjust.clone();
+    let c = ctx.clone();
+    app.spawn_task(ctx, "Copying to the clipboard…", move || {
+        let img = render_for_save(&display, &anns, include, &adj);
+        crate::screenshot::copy_clipboard(&c, &img);
+        TaskResult::Done { msg: "Copied to the clipboard".into(), reveal: None }
+    });
+}
+
 /// `chosen`: the copy's file, picked in the image browser (None asks for it first).
 fn save_picture_ex(app: &mut App, ctx: &egui::Context, overwrite: bool, chosen: Option<std::path::PathBuf>) {
     let Some(d) = app.doc.as_ref() else { return };
@@ -996,10 +1022,7 @@ fn save_picture_ex(app: &mut App, ctx: &egui::Context, overwrite: bool, chosen: 
     let adjusted = !adj.is_identity();
     // Anything baked into the file must reload the document, or effects draw twice.
     let baked = include || anns.iter().any(|a| a.visible && photo_effect(a));
-    let render = move || -> RgbaImage {
-        let base = if adjusted { Arc::new(adj.apply(&display)) } else { display.clone() };
-        picture_to_save(&base, &anns, include)
-    };
+    let render = move || -> RgbaImage { render_for_save(&display, &anns, include, &adj) };
     let settings = |fmt: OutFormat| EncodeSettings { format: fmt, jpeg_quality: 95, webp_quality: 95, heic_quality: 90, keep_exif: true, keep_icc: true, ..Default::default() };
     if overwrite {
         let Some(mut path) = d.path.clone() else {
@@ -1771,15 +1794,18 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
                         ui.label(egui::RichText::new("Vignette, blur and pixelate are always part of the saved picture.").size(11.0).weak());
                     }
                     let can_overwrite = app.doc.as_ref().map(|d| d.path.is_some()).unwrap_or(false);
-                    if ui.add_sized([ui.available_width(), 30.0], egui::Button::new("Save a copy…")).clicked() {
+                    if ui.add_sized([ui.available_width(), 30.0], egui::Button::new("Save a copy")).clicked() {
                         save_picture(app, &ctx, false);
                     }
                     let w = ui.available_width();
                     ui.add_enabled_ui(can_overwrite, |ui| {
-                        if ui.add_sized([w, 30.0], egui::Button::new("Overwrite original…")).clicked() {
+                        if ui.add_sized([w, 30.0], egui::Button::new("Overwrite original").stroke(overwrite_stroke(can_overwrite))).clicked() {
                             app.edit.confirm_overwrite = true;
                         }
                     });
+                    if ui.add_sized([w, 30.0], egui::Button::new("Save to clipboard")).on_hover_text("Copy the edited picture to the clipboard without creating a file").clicked() {
+                        save_to_clipboard(app, &ctx);
+                    }
                     if pending {
                         ui.label(egui::RichText::new("Pending adjustments are included when saving.").size(11.5).weak());
                     }
@@ -1959,10 +1985,13 @@ pub fn modals(app: &mut App, ctx: &egui::Context) {
                 ui.label(egui::RichText::new("Vignette, blur and pixelate are always part of the saved picture.").size(11.0).weak());
             }
             let w = ui.available_width();
-            if ui.add_enabled(can_overwrite, egui::Button::new(egui::RichText::new("Overwrite the original").strong()).min_size(vec2(w, 32.0))).on_disabled_hover_text("No original picture file (project or GIF): save a copy instead.").clicked() {
+            if ui.add_enabled(can_overwrite, egui::Button::new(egui::RichText::new("Overwrite original").strong()).stroke(overwrite_stroke(can_overwrite)).min_size(vec2(w, 32.0))).on_disabled_hover_text("No original picture file (project or GIF): save a copy instead.").clicked() {
                 choice = 1;
             }
-            if ui.add(egui::Button::new("Save a copy…").min_size(vec2(w, 32.0))).clicked() {
+            if ui.add(egui::Button::new("Save to clipboard").min_size(vec2(w, 32.0))).on_hover_text("Copy the edited picture to the clipboard without creating a file").clicked() {
+                save_to_clipboard(app, &ctx);
+            }
+            if ui.add(egui::Button::new("Save a copy").min_size(vec2(w, 32.0))).clicked() {
                 choice = 2;
             }
             if ui.add(egui::Button::new("Save as project (.pvp, annotations stay editable)").min_size(vec2(w, 32.0))).clicked() {

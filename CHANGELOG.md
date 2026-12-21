@@ -2,6 +2,9 @@
 
 Version history of NinjaSight Pro, newest first; the setup and the update window read the "### New in X.Y.Z" sections below.
 
+### New in 1.3.9
+- **Edit buttons renamed:** "Save a copy" and "Overwrite original" (now with a red border); new "Save to clipboard" copies the edited picture without creating a file.
+
 ### New in 1.3.8
 - **Collage, Row and Column:** zoom and move each picture inside its cell here too (wheel to zoom, drag to move, double-click to reset, Ctrl+drag to swap).
 - **Faster browsing:** the next picture is prepared at once, and when you stop for 2 seconds the 3 pictures before and after are prepared too, within a memory limit.
