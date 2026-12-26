@@ -101,6 +101,15 @@ pub fn run(dir: &Path) -> i32 {
         let newer_only = vers.iter().all(|v| crate::updates::version_in(v).map(|v| crate::updates::newer(&v, &[1, 2, 20])).unwrap_or(false));
         let descending = vers.windows(2).all(|w| crate::updates::version_in(&w[0]).zip(crate::updates::version_in(&w[1])).map(|(a, b)| crate::updates::newer(&a, &b)).unwrap_or(false));
         t.check("what's new shows the versions after the installed one, newest first", wanted && newer_only && descending && !vers.is_empty(), format!("{vers:?}"));
+        // Versions are compared as numbers (1.3.10 > 1.3.9), also in the installer name and in the CHANGELOG.
+        let (v10, v9) = (crate::updates::version_in("NinjaSightPro-Setup-1.3.10.exe"), crate::updates::version_in("v1.3.9"));
+        let num = v10.as_deref().zip(v9.as_deref()).map(|(a, b)| a == [1, 3, 10] && crate::updates::newer(a, b) && !crate::updates::newer(b, a)).unwrap_or(false);
+        let since9 = crate::updates::whats_new_since("1.3.9");
+        t.check(
+            "update check: 1.3.10 is newer than 1.3.9 (numbers, not text), and what's new since 1.3.9 starts with 1.3.10",
+            num && since9.last().map(|(v, items)| v == "1.3.10" && !items.is_empty()).unwrap_or(false) && !since9.iter().any(|(v, _)| v == "1.3.9"),
+            format!("{since9:?}"),
+        );
         t.check("what's new is empty for this version", crate::updates::whats_new_since(env!("CARGO_PKG_VERSION")).is_empty(), String::new());
         match crate::updates::selftest_online() {
             Some(r) => t.check("update check reads the real GitHub release list", r.as_ref().map(|r| !r.version.is_empty() && r.asset_url.starts_with("https://")).unwrap_or(false), format!("{:?}", r.map(|r| (r.version, r.asset_name)))),
@@ -1008,8 +1017,8 @@ pub fn run(dir: &Path) -> i32 {
 
     // Burst screenshot mode: names, frame, click test and settings.
     {
-        use crate::burst::{FRAME, burst_path, frame_rect, in_area, in_frame};
-        use crate::settings::{BurstSettings, ShotSettings};
+        use crate::burst::{BAR_GAP, FRAME, Grip, HIT, MIN_SIDE, area_minus, bar_place, burst_path, catcher_rects, frame_rect, grip_at, grip_at_mon, handle_rects, in_area, in_frame, inner_bands, inner_sides, resize_area, restore_area};
+        use crate::settings::{BurstSettings, SavedArea, ShotSettings};
         use std::path::PathBuf;
         let dir = Path::new("C:/shots");
         let none = |_: &Path| false;
@@ -1066,6 +1075,172 @@ pub fn run(dir: &Path) -> i32 {
         );
         let round: ShotSettings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         t.check("burst settings survive saving and loading", round.burst == s.burst, String::new());
+
+        // Settings saved by 1.3.9 and older have no remembered area: it loads as none, the rest is kept.
+        let old_burst: BurstSettings = serde_json::from_str(r#"{"enabled":true,"folder":null,"hotkey":"F8"}"#).unwrap();
+        t.check("old burst settings without the saved area load (no area, rest kept)", old_burst.last_area.is_none() && old_burst.enabled && old_burst.hotkey == "F8", format!("{old_burst:?}"));
+        let saved = SavedArea { rect: (2000, 100, 2600, 500), monitor: (1920, 0, 1920, 1080) };
+        s.burst.last_area = Some(saved);
+        let round: ShotSettings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        t.check("the saved burst area survives saving and loading", round.burst.last_area == Some(saved), format!("{:?}", round.burst.last_area));
+
+        // Remember the area: reused only while it fits a connected monitor exactly as it was.
+        let mons = [(0, 0, 1920, 1080), (1920, 0, 3840, 1080)];
+        let r = restore_area(Some(saved), &mons);
+        t.check("saved area on a connected monitor is restored as it was", r == Some((2000, 100, 2600, 500)), format!("{r:?}"));
+        t.check("saved area is dropped when its monitor is gone", restore_area(Some(saved), &mons[..1]).is_none(), String::new());
+        let moved = SavedArea { rect: (100, 100, 500, 400), monitor: (0, 0, 2560, 1440) };
+        t.check("saved area is dropped when the monitor changed size", restore_area(Some(moved), &mons).is_none(), String::new());
+        let half_out = SavedArea { rect: (1800, 100, 2100, 500), monitor: (0, 0, 1920, 1080) };
+        t.check("saved area is dropped when it no longer lies fully on the monitor", restore_area(Some(half_out), &mons).is_none(), String::new());
+        let tiny = SavedArea { rect: (100, 100, 105, 105), monitor: (0, 0, 1920, 1080) };
+        t.check("nothing saved or a tiny saved area means the normal selection", restore_area(None, &mons).is_none() && restore_area(Some(tiny), &mons).is_none(), String::new());
+
+        // The bar: outside the grab zone when there is room (below, above, right, left), else inside a corner.
+        let mon = (0, 0, 1920, 1080);
+        let bar = (330, 46);
+        let gap = HIT + BAR_GAP;
+        let (p, inside) = bar_place((660, 340, 1260, 740), mon, bar, gap);
+        t.check("bar of a small centred area goes outside, below it", !inside && p.1 == 740 + gap && p.0 + bar.0 <= mon.2, format!("{p:?} {inside}"));
+        let (p, inside) = bar_place((660, 900, 1260, 1060), mon, bar, gap);
+        t.check("bar goes above the area when there is no room below", !inside && p.1 == 900 - gap - bar.1, format!("{p:?} {inside}"));
+        let (p, inside) = bar_place((500, 0, 1400, 1080), mon, bar, gap);
+        t.check("bar goes right of a full-height area", !inside && p.0 == 1400 + gap && p.1 >= 0 && p.1 + bar.1 <= 1080, format!("{p:?} {inside}"));
+        let (p, inside) = bar_place((700, 0, 1900, 1080), mon, bar, gap);
+        t.check("bar goes left of the area when the right is too narrow", !inside && p.0 == 700 - gap - bar.0, format!("{p:?} {inside}"));
+        for full in [(0, 0, 1920, 1080), (0, 0, 1920, 1040), (10, 10, 1910, 1070)] {
+            let (p, inside) = bar_place(full, mon, bar, gap);
+            let br = (p.0, p.1, p.0 + bar.0, p.1 + bar.1);
+            let rects = area_minus(full, br);
+            let mut bad = 0;
+            for x in (full.0..full.2).step_by(5) {
+                for y in (full.1..full.3).step_by(5) {
+                    let in_region = rects.iter().any(|r| in_area(*r, (x, y)));
+                    if in_region == in_area(br, (x, y)) {
+                        bad += 1;
+                    }
+                }
+            }
+            t.check(
+                &format!("bar of a (nearly) full-screen area {full:?} sits inside at a corner and is cut out of the click area"),
+                inside && in_area(full, (br.0, br.1)) && in_area(full, (br.2 - 1, br.3 - 1)) && bad == 0 && !rects.iter().any(|r| in_area(*r, (br.0 + 10, br.1 + 10))),
+                format!("{p:?} bad {bad}"),
+            );
+        }
+        t.check("click area without a bar overlap stays whole", area_minus((100, 100, 500, 400), (600, 100, 700, 200)) == vec![(100, 100, 500, 400)], String::new());
+
+        // Grips on the frame: corners, edges (middle half of a side), the rest moves.
+        let a = (100, 100, 500, 400);
+        t.check(
+            "frame grips: 4 corners",
+            grip_at(a, (95, 95)) == Some(Grip::NW) && grip_at(a, (505, 95)) == Some(Grip::NE) && grip_at(a, (95, 405)) == Some(Grip::SW) && grip_at(a, (505, 405)) == Some(Grip::SE) && grip_at(a, (110, 95)) == Some(Grip::NW) && grip_at(a, (95, 130 + 150)) == Some(Grip::W),
+            String::new(),
+        );
+        t.check(
+            "frame grips: 4 edges",
+            grip_at(a, (300, 95)) == Some(Grip::N) && grip_at(a, (300, 405)) == Some(Grip::S) && grip_at(a, (95, 250)) == Some(Grip::W) && grip_at(a, (505, 250)) == Some(Grip::E),
+            String::new(),
+        );
+        t.check(
+            "frame grips: elsewhere on the frame moves, the area and the outside have none",
+            grip_at(a, (130, 95)) == Some(Grip::Move) && grip_at(a, (95, 130)) == Some(Grip::Move) && grip_at(a, (480, 405)) == Some(Grip::SE) && grip_at(a, (300, 250)).is_none() && grip_at(a, (300, 91)).is_none() && grip_at(a, (300, 92)) == Some(Grip::N) && grip_at(a, (50, 50)).is_none(),
+            format!("{:?}", grip_at(a, (480, 405))),
+        );
+        let o = frame_rect(a, HIT);
+        t.check("grip marks lie on the frame, never on the area", handle_rects(a).iter().all(|m| m.0 >= o.0 && m.1 >= o.1 && m.2 <= o.2 && m.3 <= o.3 && (m.2 <= a.0 || m.0 >= a.2 || m.3 <= a.1 || m.1 >= a.3)), String::new());
+
+        // Resize and move: min size, monitor limits, Shift keeps the proportions.
+        let sz = |r: (i32, i32, i32, i32)| (r.2 - r.0, r.3 - r.1);
+        t.check(
+            "resize by an edge or a corner",
+            resize_area(a, Grip::E, (50, 77), mon, false) == (100, 100, 550, 400) && resize_area(a, Grip::SE, (30, 20), mon, false) == (100, 100, 530, 420) && resize_area(a, Grip::W, (-30, 9), mon, false) == (70, 100, 500, 400) && resize_area(a, Grip::NW, (20, 10), mon, false) == (120, 110, 500, 400) && resize_area(a, Grip::S, (9, -20), mon, false) == (100, 100, 500, 380),
+            String::new(),
+        );
+        let (tiny_e, tiny_nw) = (resize_area(a, Grip::E, (-1000, 0), mon, false), resize_area(a, Grip::NW, (1000, 1000), mon, false));
+        t.check("resize never goes below the minimum size (the opposite side stays)", tiny_e == (100, 100, 100 + MIN_SIDE, 400) && tiny_nw == (500 - MIN_SIDE, 400 - MIN_SIDE, 500, 400), format!("{tiny_e:?} {tiny_nw:?}"));
+        t.check(
+            "resize and move stay on the monitor",
+            resize_area(a, Grip::E, (5000, 0), mon, false) == (100, 100, 1920, 400) && resize_area(a, Grip::NW, (-5000, -5000), mon, false) == (0, 0, 500, 400) && resize_area(a, Grip::Move, (-500, 5000), mon, false) == (0, 780, 400, 1080) && resize_area(a, Grip::Move, (30, -20), mon, false) == (130, 80, 530, 380),
+            String::new(),
+        );
+        let (se, se2, e) = (resize_area(a, Grip::SE, (100, 10), mon, true), resize_area(a, Grip::SE, (10, 100), mon, true), resize_area(a, Grip::E, (100, 0), mon, true));
+        let (e_w, e_h) = sz(e);
+        t.check(
+            "Shift keeps the proportions (corner follows the larger change; an edge scales the other side around its middle)",
+            se == (100, 100, 600, 475) && sz(se2).1 == 400 && (sz(se2).0 - 533).abs() <= 1 && e_w == 500 && e_h == 375 && ((e.1 + e.3) / 2 - 250).abs() <= 1,
+            format!("{se:?} {se2:?} {e:?}"),
+        );
+        let (big, small) = (resize_area(a, Grip::SE, (5000, 5000), mon, true), resize_area(a, Grip::SE, (-1000, -1000), mon, true));
+        let (bw, bh) = sz(big);
+        let (sw_, sh_) = sz(small);
+        t.check(
+            "Shift resize is clamped to the monitor and to the minimum size, proportions kept",
+            big.2 <= mon.2 && big.3 <= mon.3 && (bw as f64 / bh as f64 - 4.0 / 3.0).abs() < 0.01 && sw_.min(sh_) == MIN_SIDE && (sw_ as f64 / sh_ as f64 - 4.0 / 3.0).abs() < 0.03,
+            format!("{big:?} {small:?}"),
+        );
+
+        // Grab bands on sides at (or within 8 px of) the monitor edge move inside the area.
+        let full = mon;
+        let sides = inner_sides(full, mon);
+        let bands = inner_bands(full, mon);
+        t.check(
+            "burst full-monitor area: all 4 grab bands lie inside",
+            sides == (true, true, true, true)
+                && bands.len() == 4
+                && bands.contains(&(full.0, full.1, full.0 + HIT, full.3))
+                && bands.contains(&(full.0, full.1, full.2, full.1 + HIT))
+                && bands.contains(&(full.2 - HIT, full.1, full.2, full.3))
+                && bands.contains(&(full.0, full.3 - HIT, full.2, full.3)),
+            format!("{sides:?} {bands:?}"),
+        );
+        let (bp, bar_inside) = bar_place(full, mon, bar, gap);
+        let br = (bp.0, bp.1, bp.0 + bar.0, bp.1 + bar.1);
+        let rects = catcher_rects(full, mon, br);
+        let hits = |r: (i32, i32, i32, i32), c: (i32, i32, i32, i32)| r.0 < c.2 && c.0 < r.2 && r.1 < c.3 && c.1 < r.3;
+        let area_sum: i32 = rects.iter().map(|r| (r.2 - r.0) * (r.3 - r.1)).sum();
+        let expect = (full.2 - full.0 - 2 * HIT) * (full.3 - full.1 - 2 * HIT) - bar.0 * bar.1;
+        let left_click = (full.0 + 3, (full.1 + full.3) / 2);
+        let centre = ((full.0 + full.2) / 2, (full.1 + full.3) / 2);
+        t.check(
+            "burst full-monitor catcher excludes the 4 inner strips and the bar",
+            bar_inside
+                && area_sum == expect
+                && rects.iter().all(|r| !hits(*r, br) && bands.iter().all(|b| !hits(*r, *b)))
+                && !rects.iter().any(|r| in_area(*r, left_click))
+                && !rects.iter().any(|r| in_area(*r, (br.0 + HIT / 2, br.1 + HIT / 2))),
+            format!("{rects:?} {area_sum} of {expect}"),
+        );
+        t.check(
+            "burst full-monitor click 3 px inside left edge resizes left, centre takes a shot",
+            grip_at_mon(full, mon, left_click) == Some(Grip::W)
+                && grip_at_mon(full, mon, centre).is_none()
+                && rects.iter().any(|r| in_area(*r, centre)),
+            format!("{:?} {:?}", grip_at_mon(full, mon, left_click), grip_at_mon(full, mon, centre)),
+        );
+        let small = (660, 340, 1260, 740);
+        let (bp_s, inside_s) = bar_place(small, mon, bar, gap);
+        let br_s = (bp_s.0, bp_s.1, bp_s.0 + bar.0, bp_s.1 + bar.1);
+        t.check(
+            "burst small centred area: all 4 grab bands stay outside",
+            inner_sides(small, mon) == (false, false, false, false)
+                && inner_bands(small, mon).is_empty()
+                && !inside_s
+                && catcher_rects(small, mon, br_s) == vec![small]
+                && grip_at_mon(small, mon, (small.0 - 3, (small.1 + small.3) / 2)) == Some(Grip::W)
+                && grip_at_mon(small, mon, ((small.0 + small.2) / 2, (small.1 + small.3) / 2)).is_none(),
+            format!("{:?} {:?}", inner_sides(small, mon), inner_bands(small, mon)),
+        );
+        let top = (660, 0, 1260, 400);
+        t.check(
+            "burst area touching only the top edge: top grab band inside, other three outside",
+            inner_sides(top, mon) == (false, true, false, false)
+                && inner_bands(top, mon) == vec![(660, 0, 1260, HIT)]
+                && grip_at_mon(top, mon, (960, 3)) == Some(Grip::N)
+                && grip_at_mon(top, mon, (655, 200)) == Some(Grip::W)
+                && grip_at_mon(top, mon, (1265, 200)) == Some(Grip::E)
+                && grip_at_mon(top, mon, (960, 405)) == Some(Grip::S),
+            format!("{:?} {:?}", inner_sides(top, mon), inner_bands(top, mon)),
+        );
     }
 
     // Spotlights: the rest of the picture is darkened once, however many areas there are.

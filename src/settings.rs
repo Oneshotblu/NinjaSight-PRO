@@ -209,12 +209,22 @@ pub struct BurstSettings {
     pub folder: Option<PathBuf>,
     /// System-wide shortcut that starts / stops it.
     pub hotkey: String,
+    /// The last area used (kept by the burst helper, see `Settings::save_burst_area`).
+    pub last_area: Option<SavedArea>,
 }
 
 impl Default for BurstSettings {
     fn default() -> Self {
-        Self { enabled: false, folder: None, hotkey: "Ctrl+Shift+B".into() }
+        Self { enabled: false, folder: None, hotkey: "Ctrl+Shift+B".into(), last_area: None }
     }
+}
+
+/// A burst area in physical screen pixels (x0, y0, x1, y1; x1 / y1 exclusive) and the
+/// monitor it was on (x, y, w, h).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct SavedArea {
+    pub rect: (i32, i32, i32, i32),
+    pub monitor: (i32, i32, i32, i32),
 }
 
 /// Folder for new collages (None = same as the configured screenshot folder).
@@ -649,7 +659,22 @@ impl Settings {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let b = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        // The burst helper process updates `last_area` on disk: never overwrite it with this copy's older value.
+        let mut s = self.clone();
+        s.shot.burst.last_area = Self::load().shot.burst.last_area;
+        let b = serde_json::to_vec_pretty(&s).map_err(|e| e.to_string())?;
+        crate::imaging::write_atomic(&Self::path(), &b)
+    }
+
+    /// Remembers the burst area: reads the settings fresh (the program may have changed
+    /// them meanwhile), changes only this field and writes them back.
+    pub fn save_burst_area(a: SavedArea) -> Result<(), String> {
+        let mut s = Self::load();
+        if s.shot.burst.last_area == Some(a) {
+            return Ok(());
+        }
+        s.shot.burst.last_area = Some(a);
+        let b = serde_json::to_vec_pretty(&s).map_err(|e| e.to_string())?;
         crate::imaging::write_atomic(&Self::path(), &b)
     }
 

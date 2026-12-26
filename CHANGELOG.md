@@ -2,6 +2,11 @@
 
 Version history of NinjaSight Pro, newest first; the setup and the update window read the "### New in X.Y.Z" sections below.
 
+### New in 1.3.10
+- **Burst mode, fixed:** when the area covers (almost) the whole screen, the bar with the counter, *Change area* and *Stop* used to end up inside the area, and clicking its buttons took a shot. The bar now goes next to the area when there is room (below, above, right, left); if there is none it sits in a corner of the area and stays clickable: a click on the bar never takes a picture.
+- **Burst mode remembers the area:** the last area is saved, and the next time burst mode starts it begins on it at once, with no selection step (if that monitor and area are still there). *Change area* still lets you choose a new one.
+- **Move or resize the area after you chose it:** drag any edge or corner of the frame to resize it (Shift keeps the proportions), drag the frame elsewhere, or the small grip on the bar, to move it. The area stays on its monitor and at least 40 pixels wide and high; the next shots use the new area. When a side touches the screen edge its handle sits just inside the area.
+
 ### New in 1.3.9
 - **Edit buttons renamed:** "Save a copy" and "Overwrite original" (now with a red border); new "Save to clipboard" copies the edited picture without creating a file.
 
