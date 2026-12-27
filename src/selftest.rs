@@ -87,6 +87,56 @@ pub fn run(dir: &Path) -> i32 {
         let r = imaging::encode(&img, &s, &Metadata::default()).and_then(|b| imaging::write_atomic(&src.join(name), &b));
         t.check(&format!("write {name}"), r.is_ok(), format!("{:?} {} ms", r.err(), start.elapsed().as_millis()));
     }
+    // Camera RAW: a grey ramp saved as DNG by our own writer must develop back neutral and as bright as it was
+    // (no green cast, no darkening); a DNG is never replaced by its small embedded thumbnail.
+    {
+        let mut grey = RgbaImage::new(64, 48);
+        for (x, _, p) in grey.enumerate_pixels_mut() {
+            *p = Rgba([(x * 4) as u8, (x * 4) as u8, (x * 4) as u8, 255]);
+        }
+        let back = crate::formats::encode_dng(&grey).and_then(|b| crate::formats::decode_raw(&b));
+        let ok = back.as_ref().map(|b| b.dimensions() == (64, 48) && b.enumerate_pixels().all(|(x, _, p)| p[0].abs_diff(p[1]) <= 2 && p[1].abs_diff(p[2]) <= 2 && p[1].abs_diff((x * 4) as u8) <= 4)).unwrap_or(false);
+        t.check("camera RAW: a grey ramp written as DNG develops back neutral and with the same brightness", ok, format!("{:?}", back.as_ref().map(|b| (b.get_pixel(32, 10).0, b.get_pixel(10, 10).0)).map_err(|e| e.clone())));
+    }
+    // Camera RAW previews: a synthetic CR2-like TIFF (IFD0 = full-size JPEG strip + Orientation 6, IFD1 = small JPEG
+    // thumbnail, IFD2 = a big lossless-JPEG "raw" strip that cannot be shown). The largest showable picture is found
+    // without rawler and turned upright, and the file opens through it when rawler cannot read it.
+    {
+        let jpeg = |w: u32, h: u32| {
+            let mut v = Vec::new();
+            let im = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(w, h, image::Rgb([200, 60, 30])));
+            im.write_to(&mut std::io::Cursor::new(&mut v), image::ImageFormat::Jpeg).unwrap();
+            v
+        };
+        let (big, small) = (jpeg(32, 16), jpeg(8, 4));
+        let mut lossless = vec![0xFF, 0xD8, 0xFF, 0xC3, 0, 8, 14, 0, 4, 0, 4, 1, 0xFF, 0xD9];
+        lossless.resize(big.len() + 500, 0);
+        // IFD0 (4 entries) at 8, IFD1 (2 entries) at 62, IFD2 (2 entries) at 92, then the three pictures.
+        let (o_big, o_small) = (122u32, 122 + big.len() as u32);
+        let o_raw = o_small + small.len() as u32;
+        let mut tf = vec![b'I', b'I', 42, 0, 8, 0, 0, 0];
+        let mut ifd = |entries: &[(u16, u16, u32)], next: u32| {
+            tf.extend((entries.len() as u16).to_le_bytes());
+            for &(tag, typ, val) in entries {
+                tf.extend(tag.to_le_bytes());
+                tf.extend(typ.to_le_bytes());
+                tf.extend(1u32.to_le_bytes());
+                tf.extend(val.to_le_bytes());
+            }
+            tf.extend(next.to_le_bytes());
+        };
+        ifd(&[(0x103, 3, 6), (0x111, 4, o_big), (0x112, 3, 6), (0x117, 4, big.len() as u32)], 62);
+        ifd(&[(0x201, 4, o_small), (0x202, 4, small.len() as u32)], 92);
+        ifd(&[(0x111, 4, o_raw), (0x117, 4, lossless.len() as u32)], 0);
+        tf.extend(&big);
+        tf.extend(&small);
+        tf.extend(&lossless);
+        let found = crate::formats::embedded_jpeg(&tf);
+        t.check("camera RAW preview: the largest showable JPEG in the TIFF is found and turned upright (Orientation 6: 32x16 -> 16x32)", found.as_ref().map(|i| i.dimensions() == (16, 32)).unwrap_or(false), format!("{:?}", found.map(|i| i.dimensions())));
+        let opened = crate::formats::decode_raw_via(&tf);
+        t.check("camera RAW that rawler cannot read opens through its embedded JPEG", opened.as_ref().map(|(i, how)| i.dimensions() == (16, 32) && how.starts_with("embedded JPEG")).unwrap_or(false), format!("{:?}", opened.map(|(i, how)| (i.dimensions(), how))));
+        t.check("camera RAW preview: a file that is not a TIFF has none, and the error is the short friendly one", crate::formats::embedded_jpeg(b"not a picture").is_none() && crate::formats::decode_raw(b"not a picture").err().map(|e| e.contains("can't be decoded") && !e.contains("github")).unwrap_or(false), String::new());
+    }
     // Updates: reading the release list and comparing versions.
     {
         let (parsed, cmp, short) = crate::updates::selftest_parse();

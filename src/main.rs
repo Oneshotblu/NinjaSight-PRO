@@ -202,6 +202,44 @@ fn main() {
                 let _ = both.save(format!("{}_repaired_colorized.png", stem.display()));
                 std::process::exit(0);
             }
+            "--raw-test" => {
+                // Developer check: opens a picture as the viewer does and as the thumbnail does, prints the
+                // time and the mean RGB of both, writes <out> (viewer) and <out>_thumb.png.
+                attach_console();
+                let (Some(src), Some(out)) = (args.get(i + 1).map(PathBuf::from), args.get(i + 2).map(PathBuf::from)) else { std::process::exit(2) };
+                let mean = |im: &image::RgbaImage| {
+                    let mut s = [0u64; 3];
+                    im.pixels().for_each(|p| (0..3).for_each(|c| s[c] += p[c] as u64));
+                    let n = (im.width() as u64 * im.height() as u64).max(1) as f64;
+                    format!("mean RGB {:.1} {:.1} {:.1}", s[0] as f64 / n, s[1] as f64 / n, s[2] as f64 / n)
+                };
+                let t = std::time::Instant::now();
+                let img = match imaging::load_path(&src) {
+                    Ok((d, _)) => d.image,
+                    Err(e) => {
+                        println!("cannot open: {e}");
+                        std::process::exit(1)
+                    }
+                };
+                println!("viewer: {} ms, {}x{}, {}", t.elapsed().as_millis(), img.width(), img.height(), mean(&img));
+                if let Some(b) = std::fs::read(&src).ok().filter(|_| formats::is_raw_ext(&imaging::ext_of(&src))) {
+                    if let Ok((_, how)) = formats::decode_raw_via(&b) {
+                        println!("path: {how}");
+                    }
+                    println!("tiff preview: {}", formats::embedded_jpeg(&b).map(|p| format!("{}x{}, {}", p.width(), p.height(), mean(&p))).unwrap_or_else(|| "none".into()));
+                    // Third argument "rawler": also tries rawler's own full decode (slow), to see why a file fails.
+                    if args.get(i + 3).is_some_and(|a| a == "rawler") {
+                        let r = std::panic::catch_unwind(|| rawler::decode(&rawler::rawsource::RawSource::new_from_slice(&b), &rawler::decoders::RawDecodeParams { image_index: 0 }).map(|r| (r.width, r.height)));
+                        println!("rawler full decode: {:?}", r.map_err(|_| "panic"));
+                    }
+                }
+                let _ = img.save(&out);
+                if let Ok(th) = imaging::make_thumbnail(&src, 1200) {
+                    println!("thumbnail: {}x{}, {}", th.width(), th.height(), mean(&th));
+                    let _ = th.save(out.with_file_name(format!("{}_thumb.png", out.file_stem().unwrap_or_default().to_string_lossy())));
+                }
+                std::process::exit(0);
+            }
             "--make-icon" => {
                 attach_console();
                 let dir = args.get(i + 1).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("assets"));

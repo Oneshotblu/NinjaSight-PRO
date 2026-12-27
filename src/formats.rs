@@ -305,34 +305,142 @@ pub fn encode_j2k(img: &RgbaImage, jp2: bool, bg: [u8; 3]) -> Result<Vec<u8>, St
 // ---------------------------------------------------------------------------
 
 pub fn decode_raw(bytes: &[u8]) -> Result<RgbaImage, String> {
-    let src = rawler::rawsource::RawSource::new_from_slice(bytes);
-    let raw = rawler::decode(&src, &rawler::decoders::RawDecodeParams { image_index: 0 })
-        .map_err(|e| format!("This camera RAW file cannot be read ({e}). The camera may not be supported yet."))?;
-    let orient = raw.orientation;
-    let dev = rawler::imgop::develop::RawDevelop::default();
-    let inter = dev.develop_intermediate(&raw).map_err(|e| format!("This camera RAW file cannot be developed ({e})."))?;
-    let img = inter.to_dynamic_image().ok_or("The developed RAW picture has an unexpected size.")?;
-    use rawler::decoders::Orientation as O;
-    let img = match orient {
-        O::HorizontalFlip => img.fliph(),
-        O::Rotate180 => img.rotate180(),
-        O::VerticalFlip => img.flipv(),
-        O::Transpose => img.rotate90().fliph(),
-        O::Rotate90 => img.rotate90(),
-        O::Transverse => img.rotate270().fliph(),
-        O::Rotate270 => img.rotate270(),
-        _ => img,
+    decode_raw_via(bytes).map(|r| r.0)
+}
+
+/// Like `decode_raw`, also saying which way the picture was made (for `--raw-test`): rawler develops it,
+/// or the camera's own full-size JPEG is shown (sRAW/mRAW, or rawler cannot read the file).
+pub fn decode_raw_via(bytes: &[u8]) -> Result<(RgbaImage, String), String> {
+    let why = match std::panic::catch_unwind(|| develop_raw(bytes)) {
+        Ok(Ok(r)) => return Ok(r),
+        Ok(Err(e)) => e,
+        Err(_) => "rawler panicked".to_string(),
     };
-    Ok(img.into_rgba8())
+    match embedded_jpeg(bytes) {
+        Some(img) => Ok((img, format!("embedded JPEG (rawler: {why})"))),
+        None => Err("This camera RAW file can't be decoded (format not supported yet).".into()),
+    }
+}
+
+fn develop_raw(bytes: &[u8]) -> Result<(RgbaImage, String), String> {
+    use rawler::decoders::{FormatHint, RawDecodeParams};
+    use rawler::rawimage::RawPhotometricInterpretation as Ph;
+    let src = rawler::rawsource::RawSource::new_from_slice(bytes);
+    let p = RawDecodeParams { image_index: 0 };
+    // Headers only (no pixels decoded): size and kind of the raw data.
+    let head = rawler::global_loader().decode(&src, &p, true).map_err(|e| e.to_string())?;
+    let dec = rawler::get_decoder(&src).map_err(|e| e.to_string())?;
+    let orient = raw_orientation(&*dec, &src, &p);
+    // sRAW/mRAW (3 colours per pixel, not DNG): rawler 0.8 gets their white balance and black level wrong
+    // (green, dark picture), so the camera's own full-size JPEG is shown instead, with the camera's colours.
+    // shortcut: any 3-colour non-DNG raw takes this path, narrow it per camera if rawler fixes sRAW.
+    if matches!(head.photometric, Ph::LinearRaw) && dec.format_hint() != FormatHint::DNG {
+        if let Some(pv) = dec.preview_image(&src, &p).ok().flatten() {
+            if pv.width() as u64 * pv.height() as u64 * 2 >= head.width as u64 * head.height as u64 {
+                let mut pv = pv;
+                pv.apply_orientation(orient);
+                return Ok((pv.into_rgba8(), "embedded JPEG (sRAW/mRAW)".into()));
+            }
+        }
+    }
+    let raw = rawler::decode(&src, &p).map_err(|e| e.to_string())?;
+    let dev = rawler::imgop::develop::RawDevelop::default();
+    let inter = dev.develop_intermediate(&raw).map_err(|e| format!("cannot be developed: {e}"))?;
+    let mut img = inter.to_dynamic_image().ok_or("The developed RAW picture has an unexpected size.")?;
+    img.apply_orientation(orient);
+    Ok((img.into_rgba8(), "rawler".into()))
+}
+
+/// The camera's Orientation tag (rawler leaves `RawImage::orientation` at Normal).
+fn raw_orientation(dec: &dyn rawler::decoders::Decoder, src: &rawler::rawsource::RawSource, p: &rawler::decoders::RawDecodeParams) -> image::metadata::Orientation {
+    dec.raw_metadata(src, p)
+        .ok()
+        .and_then(|m| m.exif.orientation)
+        .and_then(|o| image::metadata::Orientation::from_exif(o as u8))
+        .unwrap_or(image::metadata::Orientation::NoTransforms)
 }
 
 /// The camera's embedded preview (fast thumbnails), when it has one.
 pub fn raw_preview(bytes: &[u8]) -> Option<RgbaImage> {
-    let src = rawler::rawsource::RawSource::new_from_slice(bytes);
-    let dec = rawler::get_decoder(&src).ok()?;
-    let p = rawler::decoders::RawDecodeParams { image_index: 0 };
-    let img = dec.preview_image(&src, &p).ok().flatten().or_else(|| dec.thumbnail_image(&src, &p).ok().flatten())?;
-    Some(img.into_rgba8())
+    let via_rawler = || {
+        let src = rawler::rawsource::RawSource::new_from_slice(bytes);
+        let dec = rawler::get_decoder(&src).ok()?;
+        let p = rawler::decoders::RawDecodeParams { image_index: 0 };
+        let mut img = dec.preview_image(&src, &p).ok().flatten().or_else(|| dec.thumbnail_image(&src, &p).ok().flatten())?;
+        img.apply_orientation(raw_orientation(&*dec, &src, &p));
+        Some(img.into_rgba8())
+    };
+    std::panic::catch_unwind(via_rawler).ok().flatten().or_else(|| embedded_jpeg(bytes))
+}
+
+/// What a TIFF-based RAW (CR2, NEF, ARW, ...) holds: its JPEG pictures as (offset, length), IFD0's Orientation and
+/// whether it is a DNG.
+struct TiffJpegs {
+    jpegs: Vec<(usize, usize)>,
+    orientation: u32,
+    dng: bool,
+}
+
+/// Walks the TIFF structure without rawler: IFD0, the IFDs chained after it and the SubIFDs, collecting the
+/// strips (StripOffsets/StripByteCounts) and thumbnails (JPEGInterchangeFormat/Length) that may hold a JPEG.
+fn tiff_jpegs(b: &[u8]) -> Option<TiffJpegs> {
+    let le = match b.get(..2)? {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let u16_at = |o: usize| b.get(o..o.checked_add(2)?).map(|s| if le { u16::from_le_bytes([s[0], s[1]]) } else { u16::from_be_bytes([s[0], s[1]]) } as u32);
+    let u32_at = |o: usize| b.get(o..o.checked_add(4)?).map(|s| if le { u32::from_le_bytes([s[0], s[1], s[2], s[3]]) } else { u32::from_be_bytes([s[0], s[1], s[2], s[3]]) });
+    if u16_at(2)? != 42 {
+        return None;
+    }
+    let first = u32_at(4)? as usize;
+    let mut out = TiffJpegs { jpegs: Vec::new(), orientation: 1, dng: false };
+    let (mut todo, mut seen) = (vec![first], Vec::<usize>::new());
+    while let Some(ifd) = todo.pop() {
+        // A damaged file may loop or point everywhere: a few IFDs are enough.
+        if seen.contains(&ifd) || seen.len() >= 16 {
+            continue;
+        }
+        seen.push(ifd);
+        let Some(n) = u16_at(ifd) else { continue };
+        let (mut strips, mut counts, mut thumb) = (Vec::new(), Vec::new(), (0usize, 0usize));
+        for i in 0..n as usize {
+            let e = ifd + 2 + 12 * i;
+            let (Some(tag), Some(typ), Some(cnt)) = (u16_at(e), u16_at(e + 2), u32_at(e + 4)) else { break };
+            let size = if typ == 3 { 2 } else { 4 };
+            let at = if cnt as usize * size <= 4 { e + 8 } else { u32_at(e + 8).unwrap_or(0) as usize };
+            let vals: Vec<usize> = (0..cnt.min(65536) as usize).filter_map(|k| if size == 2 { u16_at(at + 2 * k) } else { u32_at(at + 4 * k) }).map(|v| v as usize).collect();
+            match tag {
+                0x111 => strips = vals,
+                0x117 => counts = vals,
+                0x201 => thumb.0 = vals.first().copied().unwrap_or(0),
+                0x202 => thumb.1 = vals.first().copied().unwrap_or(0),
+                0x112 if ifd == first => out.orientation = vals.first().copied().unwrap_or(1) as u32,
+                0x14A => todo.extend(vals),
+                0xC612 => out.dng = true,
+                _ => {}
+            }
+        }
+        out.jpegs.extend(strips.into_iter().zip(counts).chain(std::iter::once(thumb)));
+        if let Some(next) = u32_at(ifd + 2 + 12 * n as usize).filter(|&x| x != 0) {
+            todo.push(next as usize);
+        }
+    }
+    Some(out)
+}
+
+/// The largest picture stored as a JPEG inside a camera RAW (not a DNG), turned upright with the TIFF Orientation
+/// tag. Found without rawler, which can fail or panic on a file whose preview is fine.
+pub fn embedded_jpeg(bytes: &[u8]) -> Option<RgbaImage> {
+    let t = tiff_jpegs(bytes).filter(|t| !t.dng)?;
+    let mut found: Vec<&[u8]> = t.jpegs.iter().filter_map(|&(o, l)| bytes.get(o..o.checked_add(l)?)).filter(|j| j.starts_with(&[0xFF, 0xD8])).collect();
+    found.sort_by_key(|j| std::cmp::Reverse(j.len()));
+    found.into_iter().find_map(|j| {
+        let mut img = image::load_from_memory_with_format(j, image::ImageFormat::Jpeg).ok()?;
+        img.apply_orientation(image::metadata::Orientation::from_exif(t.orientation as u8).unwrap_or(image::metadata::Orientation::NoTransforms));
+        Some(img.into_rgba8())
+    })
 }
 
 fn srgb_to_linear16(v: u8) -> u16 {
